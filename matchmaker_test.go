@@ -42,6 +42,7 @@ func flush() { matchbox <- mmMsg{kind: -1} }
 func newTestClient(t *testing.T, gender, seeking string) *Client {
 	return &Client{
 		ip:      t.Name(),
+		id:      newID(),
 		gender:  gender,
 		seeking: seeking,
 		ctrl:    make(chan ctrlMsg, ctrlBuf),
@@ -76,7 +77,11 @@ func received(c *Client) []string {
 	}
 	var got []string
 	for len(c.out) > 0 {
-		got = append(got, string(<-c.out))
+		f := string(<-c.out)
+		if strings.HasPrefix(f, "S:matched ") {
+			f = "S:matched" // 小动物是随机的,由 TestPets_* 单独检查
+		}
+		got = append(got, f)
 	}
 	return got
 }
@@ -279,4 +284,96 @@ func TestMatch_FallsBackToLastPartnerImmediately(t *testing.T) {
 	wantFrames(t, "a", a, "S:matched")
 	wantFrames(t, "b", b, "S:waiting", "S:matched")
 	wantPaired(t, a, b)
+}
+
+func say(c *Client, cmd string) {
+	c.handleIn(inMsg{data: []byte(cmd)})
+	flush()
+}
+
+func TestLeave_UnpairsWithoutRequeue(t *testing.T) {
+	startMatchmaker(t)
+	a, b := join(t, "", ""), join(t, "", "")
+	received(a)
+	received(b)
+	say(a, cmdLeave)
+	wantFrames(t, "a", a)
+	wantFrames(t, "b", b, "S:partner_left")
+
+	c := join(t, "", "")
+	wantFrames(t, "c", c) // a 没有在排队
+	skip(a)
+	wantFrames(t, "a", a, "S:waiting", "S:matched")
+	received(c)
+	wantPaired(t, a, c)
+}
+
+func TestBlock_NeverMatchesAgain(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		leave func(a, b *Client)
+	}{
+		{"while chatting", func(a, b *Client) { say(a, cmdBlock); say(a, cmdLeave) }},
+		{"after leaving", func(a, b *Client) { say(a, cmdLeave); say(a, cmdBlock) }},
+		{"after partner left", func(a, b *Client) { say(b, cmdLeave); received(a); say(a, cmdBlock) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			startMatchmaker(t)
+			a, b := join(t, "", ""), join(t, "", "")
+			received(a)
+			received(b)
+			tt.leave(a, b)
+			received(a)
+			received(b)
+			skip(a)
+			skip(b)
+			wantFrames(t, "a", a, "S:waiting")
+			wantFrames(t, "b", b, "S:waiting")
+
+			// 对方换了连接(刷新页面)但标签页 id 没变,仍然避开
+			leave(b)
+			b2 := newTestClient(t, "", "")
+			b2.id = b.id
+			matchbox <- mmMsg{kind: mmRegister, c: b2}
+			flush()
+			wantFrames(t, "b2", b2)
+
+			// 其他人不受影响
+			c := join(t, "", "")
+			wantFrames(t, "c", c, "S:matched")
+		})
+	}
+}
+
+func TestPets_BothSidesAgree(t *testing.T) {
+	startMatchmaker(t)
+	a, b := join(t, "", ""), join(t, "", "")
+	var ma, mb ctrlMsg = <-a.ctrl, <-b.ctrl
+	if ma.me != mb.ta || ma.ta != mb.me {
+		t.Fatalf("sides disagree: a sees %s/%s, b sees %s/%s", ma.me, ma.ta, mb.me, mb.ta)
+	}
+	if ma.me != defaultPet {
+		t.Fatalf("waiting client should be %s, got %s", defaultPet, ma.me)
+	}
+	a.handleCtrl(ma)
+	if got, want := string(<-a.out), "S:matched "+ma.me+" "+ma.ta; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestPets_Assign(t *testing.T) {
+	for range 200 {
+		if w, n := assignPets("", ""); w != defaultPet || n == w {
+			t.Fatalf("defaults: got %s/%s", w, n)
+		}
+		if w, n := assignPets("", defaultPet); n != defaultPet || w == n {
+			t.Fatalf("newcomer chose default: got %s/%s", w, n)
+		}
+		if w, n := assignPets("golden", ""); w != "golden" || n == w {
+			t.Fatalf("waiter chose: got %s/%s", w, n)
+		}
+	}
+	if w, n := assignPets("golden", "golden"); w != "golden" || n != "golden" {
+		t.Fatalf("explicit choices must be kept, got %s/%s", w, n)
+	}
 }
