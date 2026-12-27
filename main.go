@@ -634,7 +634,6 @@ func matchmaker() {
 		switch m.kind {
 		case mmRegister:
 			totalUsers++
-			log.Println("[用户进入] 新 WebSocket 连接")
 			enqueue(m.c)
 			logStatus()
 
@@ -972,6 +971,29 @@ func clientIP(r *http.Request) string {
 	return ""
 }
 
+// 日志里的 IP:被拒绝的连接记完整 IP,方便查谁在捣乱;正常用户只记打码的;
+// 配对和聊天的日志一律不记 —— 页面承诺了不留记录。
+
+func logIP(r *http.Request, ip string) string {
+	if ip == "" {
+		return r.RemoteAddr + "(未取到真实 IP)"
+	}
+	return ip
+}
+
+// maskIP 只留网段:123.45.*.*,或 IPv6 的前两组。
+func maskIP(ip string) string {
+	sep, wild := ".", ".*.*"
+	if strings.Contains(ip, ":") {
+		sep, wild = ":", ":*"
+	}
+	parts := strings.SplitN(ip, sep, 3)
+	if len(parts) < 3 {
+		return "未知 IP"
+	}
+	return parts[0] + sep + parts[1] + wild
+}
+
 func ipKey(a netip.Addr) string {
 	a = a.Unmap().WithZone("")
 	if a.Is6() {
@@ -1002,20 +1024,21 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 	// 从 URL 的 Query 参数中提取我们约定的暗号 "secret"
 	q := r.URL.Query()
 	secret := q.Get("secret")
+	ip := clientIP(r)
 	wssecret := os.Getenv("WS_SECRET")
 	if wssecret == "" {
 		wssecret = "Mingda2026"
 	}
 	// 如果暗号不匹配，在门口直接熔断，返回 403 并不给升级 WebSocket 的机会
 	if secret != wssecret {
-		log.Printf("[拦截公网盲扫] 拒绝未授权的握手")
+		log.Printf("[拒绝] 暗号错误,IP: %s", logIP(r, ip))
 		http.Error(w, "Unauthorized Access", http.StatusForbidden)
 		return
 	}
 	// ─────────────────────────────────────────────────────────────
 
-	ip := clientIP(r)
 	if ip != "" && !connLimiter.allow(ip) {
+		log.Printf("[拒绝] 连接太频繁,IP: %s", logIP(r, ip))
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
@@ -1029,6 +1052,7 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 	}
 	leave, ok := gate.enter(ip)
 	if !ok {
+		log.Printf("[拒绝] 连接数已满(单个 IP 或全站),IP: %s", logIP(r, ip))
 		http.Error(w, "Server Full", http.StatusServiceUnavailable)
 		return
 	}
@@ -1061,6 +1085,7 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 	if c.session != "" && !sessions.add(c) {
 		c.session = "" // 会话码撞了(几乎不可能):照常聊,只是不能重连
 	}
+	log.Printf("[用户进入] 来自 %s", maskIP(ip))
 	matchbox <- mmMsg{kind: mmRegister, c: c} // 首次入队;先于各 goroutine 启动,保证排在 Gone 之前
 	l := c.link                               // loop 启动后 c.link 归它所有
 	go c.run("loop", c.loop)

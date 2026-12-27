@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -355,5 +358,42 @@ func TestMissed_IsBounded(t *testing.T) {
 	}
 	if n := len(c.missed); n > missedMax {
 		t.Fatalf("kept %d short messages", n)
+	}
+}
+
+func TestMaskIP(t *testing.T) {
+	for in, want := range map[string]string{
+		"123.45.67.89":       "123.45.*.*",
+		"2408:8000:1:2::/64": "2408:8000:*",
+		"":                   "未知 IP",
+	} {
+		if got := maskIP(in); got != want {
+			t.Errorf("maskIP(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// 捣乱的记完整 IP;正常聊天的人,日志里不能出现完整 IP。
+func TestLogs_FullIPOnlyWhenRejected(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf) // log 自带锁,并发写安全
+	defer log.SetOutput(os.Stderr)
+	s := startServer(t)
+
+	a, b := pairUp(t, s, 7) // 1.1.7.1 和 1.1.7.2
+	chatWorks(t, a, b)
+	r := httptest.NewRequest(http.MethodGet, "/ws?secret=wrong", nil)
+	r.Header.Set("Test-IP", "6.6.6.6")
+	serveWs(httptest.NewRecorder(), r)
+	send(a, "/leave")
+	expect(t, b, "S:partner_left")
+
+	log.SetOutput(os.Stderr) // 停止写入后再读
+	out := buf.String()
+	if strings.Contains(out, "1.1.7.") {
+		t.Fatalf("log leaks a user's IP:\n%s", out)
+	}
+	if strings.Count(out, "1.1.*.*") != 2 || !strings.Contains(out, "暗号错误,IP: 6.6.6.6") {
+		t.Fatalf("missing expected lines:\n%s", out)
 	}
 }
