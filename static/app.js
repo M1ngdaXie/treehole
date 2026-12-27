@@ -3,7 +3,7 @@
   const app = $("app");
   const TALK_MS = 15 * 60 * 1000;
   const SECRET = "Mingda2026"; // 须与服务端 WS_SECRET 一致。公开可见,只挡盲扫,不是密码
-  const COMMANDS = ["/skip", "/next", "/leave", "/block"];
+  const COMMANDS = ["/skip", "/next", "/leave", "/block", "/typing"];
   // 提到这些时,给出求助电话。消息照常发送 —— 不能让人以为说出口了却没人回应
   const CRISIS = ["自杀", "想死", "不想活", "活不下去", "轻生", "割腕", "自残", "结束生命"];
 
@@ -60,7 +60,8 @@
     stage = next;
     app.dataset.stage = next;
     for (const el of document.querySelectorAll(".stage")) el.hidden = el.id !== next;
-    clearTimeout(waitTimer);
+    clearInterval(waitTimer);
+    showTyping(false);
     return $(next).querySelector(".view");
   }
 
@@ -71,13 +72,19 @@
   }
 
   function showWait() {
-    $("waitText").textContent = "先喝口热的，想想从哪说起";
+    const since = Date.now();
+    const HINT = "先喝口热的，想想从哪说起";
+    $("waitText").textContent = HINT;
+    $("waitTime").textContent = "已经等了 0 秒";
     Scene.show(show("wait"), { me: myPet(), ta: null, seat: true });
-    waitTimer = setTimeout(() => {
+    waitTimer = setInterval(() => {
+      const s = Math.floor((Date.now() - since) / 1000);
+      $("waitTime").textContent = "已经等了 " + (s < 60 ? "" : Math.floor(s / 60) + " 分 ") + (s % 60) + " 秒";
+      if (s < 30 || $("waitText").textContent !== HINT) return;
       $("waitText").textContent = prefs.seeking
         ? "这会儿合适的人不多，设置里改成谁都行会快一点"
         : "这会儿人不多，可以先开着，有人来会提醒你";
-    }, 30000);
+    }, 1000);
   }
 
   function showChat(me, ta, theirs) {
@@ -149,6 +156,22 @@
     }
   }
 
+  // ───────── 正在打字 ─────────
+  let typingTimer = 0;
+  let lastTyping = 0;
+  function showTyping(on) {
+    clearTimeout(typingTimer);
+    $("typing").hidden = !on;
+    Scene.typing(on);
+    if (on) typingTimer = setTimeout(() => showTyping(false), 4000); // 没有新信号就当停下了
+  }
+  // 只告诉对方「在打字」,不传内容;最多每 2 秒一次
+  function tellTyping() {
+    if (stage !== "chat" || !input.value.trim() || Date.now() - lastTyping < 2000) return;
+    lastTyping = Date.now();
+    transmit("/typing");
+  }
+
   // ───────── 聊天内容 ─────────
   function append(el) {
     const log = $("log");
@@ -186,6 +209,7 @@
     if (!text || stage !== "chat") return false;
     // 恰好打出指令的字样时加个空格,让服务端当成普通聊天
     if (!transmit(COMMANDS.includes(text) ? text + " " : text)) return false;
+    lastTyping = 0;
     $("openers").hidden = true;
     bubble(text, "mine");
     if (isCrisis(text) && !helped.me) {
@@ -232,6 +256,7 @@
     if (raw.startsWith("M:")) {
       if (stage !== "chat") return;
       const text = raw.slice(2);
+      showTyping(false);
       $("openers").hidden = true;
       bubble(text, "other");
       if (isCrisis(text) && !helped.ta) {
@@ -245,6 +270,8 @@
       helped = {};
       const known = (p, or) => (Object.hasOwn(PETS, p || "") ? p : or);
       showChat(known(me, myPet()), known(ta, hostPet()), theirs);
+    } else if (kind === "typing") {
+      if (stage === "chat") showTyping(true);
     } else if (kind === "waiting") {
       showWait();
     } else if (kind === "partner_left") {
@@ -304,7 +331,10 @@
     input.style.height = "";
     if (input.scrollHeight > 46) input.style.height = Math.min(input.scrollHeight, 122) + "px";
   }
-  input.oninput = fitInput;
+  input.oninput = () => {
+    fitInput();
+    tellTyping();
+  };
   input.onkeydown = (e) => {
     // 输入法组字时的回车是选词,不是发送
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {

@@ -44,6 +44,17 @@ const Scene = (() => {
           }
         }
       }),
+      look: make((g) => {
+        // 眼睛往右挪一格:看向旁边的座位
+        for (const x of [8, 20]) {
+          for (let j = 0; j < 4; j++) {
+            const eye = g[y + j].slice(x, x + 4);
+            const skin = g[y + j][x === 8 ? 7 : 24];
+            for (let i = 0; i < 4; i++) g[y + j][x + 1 + i] = eye[i] === "#1d181b" || eye[i] === "#fff" ? eye[i] : skin;
+            g[y + j][x] = skin;
+          }
+        }
+      }),
       ear: make((g) => {
         // 左耳尖往外歪一格
         for (let j = 0; j < 5; j++) {
@@ -61,7 +72,8 @@ const Scene = (() => {
 
   let view = null; // 当前 .view 元素
   let layout = "home"; // home:我左他右;chat:他左我右
-  let seat = false; // 是否画空座位的虚线
+  let seat = false; // 是否画空座位的虚线(等人时)
+  let typing = false; // 对方头上的打字气泡
   let t = 0;
   let scale = 5;
   let box = null; // view 的位置,单位:格
@@ -104,7 +116,7 @@ const Scene = (() => {
   function drawActor(a, x, table) {
     if (!a.on) return;
     const f = frames(a.pet);
-    const img = a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : f.open;
+    const img = a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : seat && t % 45 > 28 ? f.look : f.open;
     const walking = a.x !== a.goal;
     const up = walking ? (t % 4 < 2 ? 2 : 0) : [0, 2, 3, 2, 0][a.hop] || 0;
     const px = x + Math.round(a.x);
@@ -152,6 +164,7 @@ const Scene = (() => {
       for (let i = 0; i < 6; i++) pts.push([5 + i * 4, 3]);
       for (let i = 0; i < 5; i++) pts.push([28, 6 + i * 5]);
       pts.forEach(([x, y], i) => rect(theirs + x, table - H + y, 1, 1, i === lit ? C.cup : C.dot));
+      dots(theirs + 9, table - 15, 3, 3, C.cup);
     }
     if (!box.small) {
       drawActor(ta, theirs, table);
@@ -169,6 +182,24 @@ const Scene = (() => {
       drawActor(ta, theirs, table + 2);
       drawActor(me, mine, table + 2);
     }
+    if (typing && ta.on && ta.x === 0) {
+      // 冒在两只中间偏上,朝着对方;不够高时贴着画面顶
+      bubble(theirs + (layout === "chat" ? 26 : -8), Math.max(box.top + 1, table + (box.small ? 2 : 0) - H - 6));
+    }
+  }
+  // 三个依次跳动的点
+  function dots(x, y, size, gap, color) {
+    for (let i = 0; i < 3; i++) {
+      const phase = (t + 12 - i * 2) % 12;
+      const up = calm.matches ? 0 : [0, 1, 2, 2, 1][phase] || 0;
+      rect(x + i * (size + gap), y - up, size, size, color);
+    }
+  }
+  function bubble(x, y) {
+    rect(x + 1, y, 13, 9, C.cup);
+    rect(x, y + 1, 15, 7, C.cup);
+    rect(x + 3, y + 9, 2, 1, C.cup);
+    dots(x + 3, y + 5, 1, 3, C.ground);
   }
   function mug(x, table) {
     sprite(MUG, x, table - 7, { "#": C.cup, c: C.dot });
@@ -207,6 +238,7 @@ const Scene = (() => {
       view = el;
       layout = opts.layout || "home";
       seat = !!opts.seat;
+      typing = false;
       me.pet = opts.me;
       me.x = me.goal = 0;
       if (opts.ta) Object.assign(ta, { pet: opts.ta, on: true, x: 0, goal: 0 });
@@ -227,6 +259,9 @@ const Scene = (() => {
     },
     hop(who) {
       (who === "me" ? me : ta).hop = 5;
+    },
+    typing(on) {
+      typing = on;
     },
     portrait: (key) => frames(key).open,
   };

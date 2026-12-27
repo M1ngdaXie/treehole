@@ -37,9 +37,10 @@
       </main>
 
       <main id="wait" class="stage" hidden>
-        <div class="words mid" role="status">
+        <div class="words mid">
           <h1>正在等人坐下</h1>
-          <p id="waitText"></p>
+          <p id="waitTime"></p>
+          <p id="waitText" role="status"></p>
         </div>
         <div class="view"></div>
         <div class="actions">
@@ -55,6 +56,7 @@
           </div>
         </div>
         <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="聊天内容"></div>
+        <p id="typing" hidden>TA 正在打字<i></i><i></i><i></i></p>
         <div id="openers">
           <p>不知道怎么开口，点一句就发</p>
           <button class="btn say"></button>

@@ -200,7 +200,7 @@ p,
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 16px 14px;
+  padding: 16px 14px 32px;
   background: var(--bg);
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
@@ -239,6 +239,44 @@ p,
   color: inherit;
   font-weight: 700;
   text-underline-offset: 4px;
+}
+/* 盖在聊天区底边上,出现和消失时不推动内容 */
+#typing {
+  position: relative;
+  z-index: 1;
+  height: 30px;
+  margin-top: -30px;
+  padding: 0 18px;
+  background: var(--bg);
+}
+#typing i {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-left: 6px;
+  background: var(--text);
+  animation: dot 0.9s steps(1) infinite;
+}
+#typing i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+#typing i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes dot {
+  0%,
+  100% {
+    transform: none;
+  }
+  15%,
+  40% {
+    transform: translateY(-4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #typing i {
+    animation: none;
+  }
 }
 #openers {
   display: flex;
@@ -313,7 +351,7 @@ p,
 
 /* 极矮的窗口:收起副标题,给小动物留位置 */
 @container (max-height: 500px) and (max-width: 719px) {
-  .words p,
+  .words p:not(#waitTime),
   #mood legend {
     display: none;
   }
@@ -471,9 +509,10 @@ label input:focus-visible + span {
     padding: 16px 20px;
   }
   #log {
-    padding: 24px;
+    padding: 24px 24px 36px;
   }
   #openers,
+  #typing,
   #form {
     padding-left: 24px;
     padding-right: 24px;
