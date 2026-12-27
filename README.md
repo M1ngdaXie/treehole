@@ -31,7 +31,11 @@ The design uses an **actor model** to avoid locks on hot paths:
 | Client → server | `/block` (exact) | never match the most recent partner again |
 | Server → client | `S:matched <mine> <theirs> <mood>` | you've been paired: the two pets (consistent on both sides) and what your partner wants tonight (`talk`/`listen`/`any`) |
 | Server → client | `S:blocked` | your `/block` was recorded |
+| Client → server | `/away` (exact) | the phone put the page in the background: hold my seat |
+| Client → server | `/bye` (exact) | end the session now, no seat held |
 | Client → server | `/typing` (exact) | tell the partner you are typing (no content); throttled silently |
+| Server → client | `S:partner_away` / `S:partner_back` | your partner dropped off or returned |
+| Server → client | `S:resumed` / `S:expired` | reply to a reconnect: seat kept, or gone |
 | Server → client | `S:typing` | your partner is typing; clients hide it after 4 s without another |
 | Server → client | `S:waiting` | your `/skip` was accepted, looking for the next person |
 | Server → client | `S:partner_left` | your partner disconnected |
@@ -41,6 +45,10 @@ The design uses an **actor model** to avoid locks on hot paths:
 Handshake query: `secret`, `gender` (`male`/`female`), `seeking` (`opposite`/`same`), `mood` (`talk`/`listen`), `pet` (a key of `pets` in main.go), `id` (random per browser tab, used only for `/block`). All but `secret` are optional.
 
 Blocks live in memory for 24 hours and are keyed by the tab's random `id`, so closing the tab resets that person's identity. The `id` is never logged or sent to the partner.
+
+### Holding a seat
+
+Phones cut a page's connection when it goes to the background. If the handshake carried a random `session` code (16 to 64 characters), a dropped connection holds the seat for one minute (`graceTime`): the partner is told, messages for the absent person are kept in memory (at most 100 or 16 KB, cleared when the chat ends), and someone waiting is skipped by matching but keeps their place. Reconnect with the same `session` plus `resume=1` to pick up again.
 
 ### Frontend (`static/`, no build step)
 

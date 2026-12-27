@@ -52,12 +52,12 @@
       <main id="chat" class="stage" hidden>
         <div class="view">
           <div class="bar">
-            <span id="timer" role="timer"></span>
+            <span id="timer" role="timer"><span class="pre">还剩 </span><span id="left"></span></span>
             <button id="leave" class="link">离开</button>
           </div>
         </div>
         <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="聊天内容"></div>
-        <p id="typing" hidden>TA 正在打字<i></i><i></i><i></i></p>
+        <p id="status" role="status" hidden><span id="statusText"></span><i></i><i></i><i></i></p>
         <div id="openers">
           <p>不知道怎么开口，点一句就发</p>
           <button class="btn say"></button>

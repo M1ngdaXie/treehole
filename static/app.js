@@ -1,6 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const app = $("app");
+  const MOBILE = matchMedia("(pointer: coarse)").matches; // 手机和平板
   const TALK_MS = 15 * 60 * 1000;
   const SECRET = "Mingda2026"; // 须与服务端 WS_SECRET 一致。公开可见,只挡盲扫,不是密码
   const COMMANDS = ["/skip", "/next", "/leave", "/block", "/typing"];
@@ -31,10 +32,12 @@
 
   const savePrefs = () => save(localStorage, "yehua", JSON.stringify(prefs));
 
+  const randomCode = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+
   // 只在这个标签页里有效的随机串,用于「不想再遇到 TA」;关掉标签页就没了
   let tabId = load(sessionStorage, "yehua-id");
   if (!tabId) {
-    tabId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    tabId = randomCode();
     save(sessionStorage, "yehua-id", tabId);
   }
 
@@ -128,6 +131,7 @@
     app.dataset.stage = next;
     for (const el of document.querySelectorAll(".stage")) el.hidden = el.id !== next;
     clearInterval(waitTimer);
+    showAway(false);
     showTyping(false);
     return $(next).querySelector(".view");
   }
@@ -147,7 +151,7 @@
     keepAwake(10 * 60 * 1000); // 最多 10 分钟,免得忘了关把电耗光
     showSound();
     const since = Date.now();
-    const HINT = "先喝口热的，想想从哪说起";
+    const HINT = MOBILE ? "尽量别切出去，切走会暂停配对" : "先喝口热的，想想从哪说起";
     $("waitText").textContent = HINT;
     $("waitTime").textContent = "已经等了 0 秒";
     Scene.show(show("wait"), { me: myPet(), ta: null, seat: true });
@@ -157,7 +161,9 @@
       if (s < 30 || $("waitText").textContent !== HINT) return;
       $("waitText").textContent = prefs.seeking
         ? "这会儿合适的人不多，设置里改成谁都行会快一点"
-        : "这会儿人不多，可以先开着，有人来会提醒你";
+        : MOBILE
+          ? "这会儿人不多，开着放在旁边就好，屏幕不会熄"
+          : "这会儿人不多，可以先开着，有人来会提醒你";
     }, 1000);
   }
 
@@ -173,6 +179,7 @@
     Scene.show(view, { layout: "chat", me, ta: null });
     Scene.arrive(ta);
     note(`有人坐下来了\n这次你是${PETS[me].name}，TA 是${PETS[ta].name}${introduce(theirs)}`);
+    if (MOBILE) note("切出去别超过 1 分钟，TA 会等你");
     startTimer();
     keepAwake(TALK_MS);
     clink();
@@ -186,6 +193,7 @@
     ta: ["TA 先走了", "说过的话没有留下\n能说出来，就很好"],
     time: ["15 分钟到了", "说过的话没有留下\n能说出来，就很好"],
     lost: ["连接断了", "可能是网络不太好"],
+    late: ["离开得有点久", "座位只能留 1 分钟，这段对话已经结束了"],
     refused: ["没连上", "可能是人太多，或者网络不太好\n过一会儿再试试"],
   };
   function showAfter(why) {
@@ -196,7 +204,7 @@
     $("afterTitle").textContent = AFTER[why][0];
     $("afterText").textContent = AFTER[why][1];
     $("again").disabled = false;
-    $("block").hidden = why === "lost" || why === "refused";
+    $("block").hidden = ["lost", "late", "refused"].includes(why);
     $("block").disabled = false;
     $("block").innerHTML = "<u>不想再遇到 TA</u>";
     const view = show("after");
@@ -204,7 +212,7 @@
     if (why !== "me") Scene.depart();
   }
 
-  // ───────── 倒计时:平时藏着,最后 1 分钟才出现 ─────────
+  // ───────── 倒计时:一直显示但不抢眼,最后 1 分钟才变亮并提醒 ─────────
   let deadline = 0;
   let ticker = 0;
   let warned = false;
@@ -212,11 +220,12 @@
     stopTimer();
     deadline = Date.now() + TALK_MS;
     warned = false;
+    $("timer").classList.remove("soon");
+    tick();
     ticker = setInterval(tick, 500);
   }
   function stopTimer() {
     clearInterval(ticker);
-    $("timer").textContent = "";
   }
   function tick() {
     const left = Math.ceil((deadline - Date.now()) / 1000);
@@ -225,22 +234,44 @@
       showAfter("time");
       return;
     }
+    $("left").textContent = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
     if (left > 60) return;
-    $("timer").textContent = "还剩 " + left + " 秒";
     if (!warned) {
       warned = true;
+      $("timer").classList.add("soon");
       note("还有最后 1 分钟，想说的可以说了");
     }
   }
 
-  // ───────── 正在打字 ─────────
+  // ───────── 输入框上方的状态:重连中 / 对方暂离 / 正在打字 ─────────
   let typingTimer = 0;
+  let awayTimer = 0;
   let lastTyping = 0;
+  let taTyping = false;
+  let taAway = false;
+  function refreshStatus() {
+    const text = !session ? "" : !online ? "正在重新连接" : taAway ? "TA 暂时离开了，座位留 1 分钟" : taTyping ? "TA 正在打字" : "";
+    const log = $("log");
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    $("status").hidden = !text;
+    if (atEnd) log.scrollTop = log.scrollHeight; // 状态行出现时别盖住最后一条
+    $("statusText").textContent = text;
+    $("status").classList.toggle("moving", !taAway || !online);
+    Scene.typing(taTyping && !taAway);
+    Scene.asleep(taAway);
+  }
   function showTyping(on) {
     clearTimeout(typingTimer);
-    $("typing").hidden = !on;
-    Scene.typing(on);
+    taTyping = on;
     if (on) typingTimer = setTimeout(() => showTyping(false), 4000); // 没有新信号就当停下了
+    refreshStatus();
+  }
+  function showAway(on) {
+    clearTimeout(awayTimer);
+    if (!on) taAway = false;
+    // 只是切出去一两秒就不提了
+    else awayTimer = setTimeout(() => ((taAway = true), refreshStatus()), 2000);
+    refreshStatus();
   }
   // 只告诉对方「在打字」,不传内容;最多每 2 秒一次
   function tellTyping() {
@@ -297,51 +328,105 @@
   }
 
   // ───────── 连接 ─────────
+  // 一次会话可以换好几条连接:手机切到后台时系统会掐断它,服务器留座 1 分钟,
+  // 回来凭会话码接上。
+  const SEAT_MS = 60 * 1000;
   let ws = null;
-  let resume = false; // 等人时断开了,回到页面后要重连
-  let hiddenAt = 0;
+  let session = null; // 会话码;null 表示没有进行中的会话
+  let online = false; // 可以收发
+  let lostAt = 0; // 从什么时候起断着
+  let retryTimer = 0;
+
   function transmit(text) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (!online || ws.readyState !== WebSocket.OPEN) return false;
     ws.send(text);
     return true;
   }
+  // 真的走了:让服务器立刻收场,不用留座
   function hangUp() {
+    clearTimeout(retryTimer);
+    transmit("/bye");
     const old = ws;
     ws = null; // 先解除引用,旧连接的事件就不再影响画面
-    if (old) old.close();
+    session = null;
+    online = false;
+    old?.close();
   }
 
   function connect() {
     hangUp();
-    resume = false;
     showWait();
-    const q = new URLSearchParams({ secret: SECRET, id: tabId });
-    for (const k of ["gender", "seeking", "pet"]) if (prefs[k]) q.set(k, prefs[k]);
-    if (mood()) q.set("mood", mood());
+    session = randomCode();
+    const extra = {};
+    for (const k of ["gender", "seeking", "pet"]) if (prefs[k]) extra[k] = prefs[k];
+    if (mood()) extra.mood = mood();
+    open(extra);
+  }
+
+  function open(extra) {
+    const fresh = !("resume" in extra);
+    const q = new URLSearchParams({ secret: SECRET, id: tabId, session, ...extra });
+    const old = ws;
     const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?" + q);
     ws = sock;
-    let opened = false;
-    sock.onopen = () => (opened = true);
+    online = false;
+    old?.close();
+    const giveUp = setTimeout(() => sock.close(), 8000); // 网络半死不活时别一直干等
+    sock.onopen = () => {
+      clearTimeout(giveUp);
+      if (ws === sock && fresh) online = true; // 重连的要等服务器回 resumed
+    };
     sock.onmessage = (e) => {
       if (ws === sock) receive(String(e.data));
     };
     sock.onclose = () => {
+      clearTimeout(giveUp);
       if (ws !== sock) return;
-      ws = null;
-      // 等人时切去别的 App,手机会断开连接:回来后接着等,不用重新点
-      if (stage === "wait" && opened) {
-        if (document.hidden) resume = true;
-        else connect();
+      if (fresh && !online) {
+        ws = session = null;
+        showAfter("refused");
         return;
       }
-      if (stage === "wait" || stage === "chat") showAfter(opened ? "lost" : "refused");
+      if (online) lostAt = Date.now();
+      online = false;
+      if (!document.hidden && stage !== "after") retry();
     };
   }
+
+  function retry() {
+    clearTimeout(retryTimer);
+    if (Date.now() - lostAt > SEAT_MS + 10000) {
+      hangUp();
+      showAfter("lost");
+      return;
+    }
+    refreshStatus();
+    retryTimer = setTimeout(() => open({ resume: "1" }), Date.now() - lostAt < 1000 ? 0 : 1500);
+  }
+
+  // 切走和回来。电脑上切标签页不会断线,不用管;手机上一律当作离开,回来就换条新连接
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) document.title = "夜话";
+    if (document.hidden) {
+      if (MOBILE) transmit("/away");
+      return;
+    }
+    holdLock(); // 防熄屏的锁切走时会被系统收回,回来再要一次
+    if (!session || (online && !MOBILE)) return;
+    clearTimeout(retryTimer);
+    lostAt = Date.now(); // 座位还在不在由服务器说了算
+    open({ resume: "1" });
+    refreshStatus();
+  });
+  // 关掉或离开页面(切到别的 App 不会触发)
+  addEventListener("pagehide", hangUp);
+  addEventListener("pageshow", (e) => e.persisted && location.reload());
 
   function receive(raw) {
     if (raw.startsWith("M:")) {
       if (stage !== "chat") return;
       const text = raw.slice(2);
+      showAway(false);
       showTyping(false);
       $("openers").hidden = true;
       bubble(text, "other");
@@ -357,6 +442,16 @@
       helped = {};
       const known = (p, or) => (Object.hasOwn(PETS, p || "") ? p : or);
       showChat(known(me, myPet()), known(ta, hostPet()), theirs);
+    } else if (kind === "resumed") {
+      online = true;
+      refreshStatus();
+    } else if (kind === "expired") {
+      const was = stage;
+      ws = session = null;
+      if (was === "wait") connect();
+      else if (was === "chat") showAfter("late");
+    } else if (kind === "partner_away" || kind === "partner_back") {
+      if (stage === "chat") showAway(kind === "partner_away");
     } else if (kind === "typing") {
       if (stage === "chat") showTyping(true);
     } else if (kind === "waiting") {
@@ -401,7 +496,7 @@
   };
   $("block").onclick = () => {
     if (transmit("/block")) $("block").disabled = true;
-    else $("block").textContent = "连接已断开，这次没能记下";
+    else $("block").textContent = "离开太久，这次没能记下";
   };
 
   // 离开要点两下,免得手滑
@@ -504,16 +599,6 @@
     vv.addEventListener("resize", fitScreen);
     vv.addEventListener("scroll", fitScreen);
   }
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      hiddenAt = Date.now();
-      return;
-    }
-    document.title = "夜话";
-    holdLock(); // 切走时系统会收回,回来再要一次
-    // 离开太久时连接可能已经死了而浏览器没察觉,干脆重连
-    if (stage === "wait" && (resume || Date.now() - hiddenAt > 40000)) connect();
-  });
 
   fitScreen();
   showHome();

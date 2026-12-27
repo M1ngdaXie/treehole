@@ -73,6 +73,7 @@ const Scene = (() => {
   let view = null; // 当前 .view 元素
   let layout = "home"; // home:我左他右;chat:他左我右
   let seat = false; // 是否画空座位的虚线(等人时)
+  // ta.asleep:对方暂时离开时闭着眼
   let typing = false; // 对方头上的打字气泡
   let t = 0;
   let scale = 5;
@@ -82,7 +83,8 @@ const Scene = (() => {
     const app = canvas.parentElement.getBoundingClientRect();
     const r = view.getBoundingClientRect();
     const small = view.querySelector(".bar") && app.width < 720; // 手机聊天页:只留桌沿
-    const room = small ? 44 : 0;
+    const slim = small && r.height < 90; // 键盘弹出时:只有一条,紧贴着画
+    const room = small && !slim ? 44 : 0;
     scale = Math.max(2, Math.min(9, Math.floor(r.width / 76), Math.floor((r.height - room) / (small ? 38 : 62))));
     canvas.width = Math.ceil(app.width / scale);
     canvas.height = Math.ceil(app.height / scale);
@@ -91,6 +93,7 @@ const Scene = (() => {
     const wide = app.width >= 720;
     box = {
       small,
+      slim,
       wide,
       left: Math.round((r.left - app.left) / scale),
       width: Math.floor(r.width / scale),
@@ -116,7 +119,7 @@ const Scene = (() => {
   function drawActor(a, x, table) {
     if (!a.on) return;
     const f = frames(a.pet);
-    const img = a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : seat && t % 45 > 28 ? f.look : f.open;
+    const img = a.asleep || a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : seat && t % 45 > 28 ? f.look : f.open;
     const walking = a.x !== a.goal;
     const up = walking ? (t % 4 < 2 ? 2 : 0) : [0, 2, 3, 2, 0][a.hop] || 0;
     const px = x + Math.round(a.x);
@@ -136,7 +139,7 @@ const Scene = (() => {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     const cx = box.left + Math.floor(box.width / 2);
-    const table = box.wide ? Math.round(box.top + (box.bottom - box.top) * 0.66) : box.bottom - (box.small ? 7 : 25);
+    const table = box.wide ? Math.round(box.top + (box.bottom - box.top) * 0.66) : box.bottom - (box.slim ? 3 : box.small ? 7 : 25);
 
     if (box.small) rect(0, 0, w, h, C.ground);
     // 星星只落在小动物上方的空处,不压到字
@@ -144,6 +147,8 @@ const Scene = (() => {
       const sx = box.left + ((i * 37 + 11) % Math.max(1, box.width));
       const sy = box.top + 1 + ((i * 23 + 5) % Math.max(1, table - H - box.top - 1));
       if (table - H - box.top < 6 && !box.small) break;
+      // 手机聊天页:让开左上角的倒计时和右上角的「离开」
+      if (box.small && sy * scale < 48 && (sx < w * 0.36 || sx > w * 0.78)) continue;
       rect(sx, sy, 1, 1, (t + i * 9) % 60 < 6 ? C.dot : C.top);
     }
     if (!box.small) {
@@ -182,7 +187,7 @@ const Scene = (() => {
       drawActor(ta, theirs, table + 2);
       drawActor(me, mine, table + 2);
     }
-    if (typing && ta.on && ta.x === 0) {
+    if (typing && !box.slim && ta.on && ta.x === 0) {
       // 冒在两只中间偏上,朝着对方;不够高时贴着画面顶
       bubble(theirs + (layout === "chat" ? 26 : -8), Math.max(box.top + 1, table + (box.small ? 2 : 0) - H - 6));
     }
@@ -259,6 +264,9 @@ const Scene = (() => {
     },
     hop(who) {
       (who === "me" ? me : ta).hop = 5;
+    },
+    asleep(on) {
+      ta.asleep = on;
     },
     typing(on) {
       typing = on;

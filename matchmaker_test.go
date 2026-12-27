@@ -46,7 +46,7 @@ func newTestClient(t *testing.T, gender, seeking string) *Client {
 		seeking: seeking,
 		ctrl:    make(chan ctrlMsg, ctrlBuf),
 		in:      make(chan inMsg, inBuf),
-		out:     make(chan []byte, outBuf),
+		link:    &link{out: make(chan []byte, outBuf), dead: make(chan struct{})},
 		done:    make(chan struct{}),
 	}
 }
@@ -59,7 +59,7 @@ func join(t *testing.T, gender, seeking string) *Client {
 }
 
 func skip(c *Client) {
-	c.handleIn(inMsg{data: []byte(cmdSkip)})
+	c.handleIn(inMsg{data: []byte(cmdSkip), link: c.link})
 	flush()
 }
 
@@ -75,8 +75,8 @@ func received(c *Client) []string {
 		c.handleCtrl(<-c.ctrl)
 	}
 	var got []string
-	for len(c.out) > 0 {
-		f := string(<-c.out)
+	for len(c.link.out) > 0 {
+		f := string(<-c.link.out)
 		if strings.HasPrefix(f, "S:matched ") {
 			f = "S:matched" // 小动物是随机的,由 TestPets_* 单独检查
 		}
@@ -286,7 +286,7 @@ func TestMatch_FallsBackToLastPartnerImmediately(t *testing.T) {
 }
 
 func say(c *Client, cmd string) {
-	c.handleIn(inMsg{data: []byte(cmd)})
+	c.handleIn(inMsg{data: []byte(cmd), link: c.link})
 	flush()
 }
 
@@ -355,7 +355,7 @@ func TestPets_BothSidesAgree(t *testing.T) {
 		t.Fatalf("waiting client should be %s, got %s", defaultPet, ma.me)
 	}
 	a.handleCtrl(ma)
-	if got, want := string(<-a.out), "S:matched "+ma.me+" "+ma.ta+" any"; got != want {
+	if got, want := string(<-a.link.out), "S:matched "+ma.me+" "+ma.ta+" any"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
@@ -494,4 +494,30 @@ func TestTyping(t *testing.T) {
 	say(b, cmdLeave)
 	relay()
 	wantFrames(t, "b", b)
+}
+
+func TestAway_WaiterIsSkippedUntilBack(t *testing.T) {
+	startMatchmaker(t)
+	a := join(t, "", "")
+	matchbox <- mmMsg{kind: mmAway, c: a}
+	b := join(t, "", "")
+	wantFrames(t, "b", b) // 不会配到一个切走的人
+
+	matchbox <- mmMsg{kind: mmBack, c: a}
+	flush()
+	wantFrames(t, "a", a, "S:matched")
+	wantFrames(t, "b", b, "S:matched")
+	wantPaired(t, a, b)
+}
+
+func TestAway_KeepsPlaceInQueue(t *testing.T) {
+	startMatchmaker(t)
+	q := queued(t, "", "")
+	matchbox <- mmMsg{kind: mmAway, c: q[0]}
+	matchbox <- mmMsg{kind: mmBack, c: q[0]}
+	flush()
+	c := join(t, "", "")
+	if m := <-c.ctrl; m.partner != q[0] {
+		t.Fatal("coming back should not lose the place in line")
+	}
 }

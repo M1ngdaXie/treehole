@@ -55,12 +55,24 @@ const (
 	cmdLeave = "/leave" // 离开当前对方,但不重新排队(连接保留,之后可 /skip 再找人)
 	cmdBlock = "/block" // 不想再遇到最近聊过的这个人
 
+	cmdAway = "/away" // 手机切到后台了:先留座,不配对
+	cmdBye  = "/bye"  // 真的走了(关页面、点了结束):立刻收场,不留座
+
 	cmdTyping = "/typing" // 正在打字;只告诉对方这件事,不含内容
 )
 
 const (
 	blockTTL = 24 * time.Hour // 「不想再遇到」只记在内存里,到期或重启即忘
 	maxIDLen = 64
+)
+
+// 手机切到后台时系统会掐断连接。先留座 graceTime,他回来凭会话码接着聊;
+// 期间对方说的话暂存在内存里(有上限),回来时补上,对话一结束就清掉。
+var graceTime = time.Minute
+
+const (
+	missedMax   = 100
+	missedBytes = 16 << 10
 )
 
 // 小动物:每次配对由服务器分配,双方看到的一致。名字须与 static/pets.js 一致。
@@ -91,7 +103,8 @@ type ctrlMsg struct {
 type inMsg struct {
 	from   *Client
 	data   []byte
-	typing bool // 对方正在打字,此时 data 为空
+	signal string // 对方的状态(typing / partner_away / partner_back),此时 data 为空
+	link   *link  // 仅本人 socket 的消息用:从哪条连接来的
 }
 
 // matchmaker 信箱消息。
@@ -103,6 +116,8 @@ const (
 	mmGone                   // 连接焚毁:出队 + 通知对方
 	mmLeave                  // 解除当前配对,不重新找人
 	mmBlock                  // 本人不想再遇到 blockID
+	mmAway                   // 暂时不在:留在队里,但先不配对
+	mmBack                   // 回来了:可以配对了
 )
 
 type mmMsg struct {
@@ -119,7 +134,6 @@ var matchbox = make(chan mmMsg, 256) // matchmaker 唯一入口;FIFO 保证 Gone
 // Client 是一个连接着的人的 actor。没有任何身份信息,不存历史消息。
 // partner 是私有状态,只有本人的 loop() 读写 —— 不需要任何锁。
 type Client struct {
-	conn    *websocket.Conn
 	gender  string        // "male" | "female" | ""
 	seeking string        // "opposite" | "same" | "" (空==随便)
 	id      string        // 浏览器标签页自带的随机串,只用于「不想再遇到」;不写日志、不告诉对方
@@ -128,30 +142,66 @@ type Client struct {
 	release func()        // 归还连接名额,shutdown 时调用一次
 	ctrl    chan ctrlMsg  // 控制信箱(matchmaker 投)
 	in      chan inMsg    // 入站信箱(自己的 readPump + 对方的聊天)
-	out     chan []byte   // 出站信箱(writePump 抽干写回连接)
+	attach  chan *link    // 重连上来的新连接
+	lost    chan *link    // 断掉的连接
+	session string        // 会话码:浏览器生成的随机串,重连凭证;空 == 断线即走
 	done    chan struct{} // 关闭即焚信号,close 一次
 	once    sync.Once
 
-	partner                              *Client // 仅 loop() 访问
-	matchBucket, msgBucket, typingBucket bucket  // 仅 loop() 访问:限流
+	partner *Client // 仅 loop() 访问
+
+	// 仅 loop() 访问:当前连接,以及是否暂时不在、不在期间错过的消息
+	link   *link
+	away   bool
+	missed [][]byte
+
+	matchBucket, msgBucket, typingBucket bucket // 仅 loop() 访问:限流
 
 	lastID string // 仅 loop() 访问:最近聊过的人的 id,供 /block 用(只存 id,避免旧连接互相引用而无法回收)
 
 	connectTime time.Time // 统计：记录连接建立的时间
 }
 
-// shutdown 焚毁本连接:关 done(让三个泵 and loop 退出)、通知 matchmaker 出队、关 conn。
+// link 是一条具体的 WebSocket 连接。Client 是一次会话,手机切走再回来时会换 link。
+type link struct {
+	conn *websocket.Conn
+	out  chan []byte   // writePump 抽干写回连接
+	dead chan struct{} // 连接已断
+	once sync.Once
+}
+
+func newLink(conn *websocket.Conn) *link {
+	return &link{conn: conn, out: make(chan []byte, outBuf), dead: make(chan struct{})}
+}
+
+func (l *link) close() {
+	l.once.Do(func() {
+		close(l.dead)
+		go l.conn.Close() // 关连接可能阻塞在 I/O,放独立 goroutine
+	})
+}
+
+// shutdown 结束整个会话:关 done(各 goroutine 退出,writePump 关掉连接)、通知 matchmaker。
 // 幂等(sync.Once)。matchmaker 收到 Gone 后会解除配对并通知对方,因此这里不直接碰对方。
 func (c *Client) shutdown() {
 	c.once.Do(func() {
 		close(c.done)
+		sessions.remove(c)
 		// 异步投 Gone:不在 Once 内阻塞;matchmaker 永不阻塞,会很快抽干。
 		go func() {
 			matchbox <- mmMsg{kind: mmGone, c: c}
 			c.release()
 		}()
-		go c.conn.Close() // 关连接可能阻塞在 I/O,放独立 goroutine
 	})
+}
+
+// lostLink 连接断了:告诉 loop,由它决定留座还是结束。
+func (c *Client) lostLink(l *link) {
+	l.close()
+	select {
+	case c.lost <- l:
+	case <-c.done:
+	}
 }
 
 // run 跑本连接的一个 goroutine。Go 里任何一个 goroutine panic 都会让整个进程退出,
@@ -185,14 +235,65 @@ func (c *Client) postIn(m inMsg) {
 	}
 }
 
-// write 把一帧排进出站信箱;阻塞直到有空位或已焚毁。
-// 若连接写端真的卡死,writePump 的 writeWait 截止会触发错误 → shutdown → done 关闭 → 这里经
-// <-c.done 解除阻塞。所以不会永久卡住,也不会误杀短暂积压的活跃连接。
+// write 发一帧给浏览器;人不在时先存着,回来再给。
 func (c *Client) write(b []byte) {
+	if !c.away {
+		c.push(b)
+		return
+	}
+	c.missed = append(c.missed, b)
+	size := 0
+	for i := len(c.missed) - 1; i >= 0; i-- {
+		if size += len(c.missed[i]); size > missedBytes || len(c.missed)-i > missedMax {
+			c.missed = slices.Clone(c.missed[i+1:]) // 存不下就丢最早的
+			break
+		}
+	}
+}
+
+// push 排进出站信箱,阻塞直到有空位。若连接写端卡死,writePump 的 writeWait 截止会关掉
+// link.dead,这里随之解除阻塞。
+func (c *Client) push(b []byte) {
 	select {
-	case c.out <- b:
+	case c.link.out <- b:
+	case <-c.link.dead:
 	case <-c.done:
 	}
+}
+
+// leaveSeat 人暂时不在了(切到后台或断线):留座,并告诉 matchmaker 和对方。
+func (c *Client) leaveSeat() {
+	c.away = true
+	matchbox <- mmMsg{kind: mmAway, c: c}
+	c.tellPartner("partner_away")
+}
+
+// comeBack 人回来了:换上新连接,补上错过的消息。
+func (c *Client) comeBack(l *link) {
+	c.link.close()
+	c.link = l
+	c.push([]byte("S:resumed"))
+	for _, b := range c.missed {
+		c.push(b)
+	}
+	c.missed = nil
+	if c.away {
+		c.away = false
+		matchbox <- mmMsg{kind: mmBack, c: c}
+		c.tellPartner("partner_back")
+	}
+}
+
+func (c *Client) tellPartner(signal string) {
+	if c.partner != nil {
+		c.partner.postIn(inMsg{from: c, signal: signal})
+	}
+}
+
+// endChat 对话结束:不再认得对方,暂存的聊天内容也一并清掉。
+func (c *Client) endChat() {
+	c.partner = nil
+	c.missed = nil
 }
 
 func (c *Client) sysMsg(kind string) { c.write([]byte("S:" + kind)) }
@@ -201,6 +302,7 @@ func (c *Client) sysMsg(kind string) { c.write([]byte("S:" + kind)) }
 
 // loop 优先抽干 ctrl(配对/解除配对的状态必须及时反映),再处理一条入站。
 func (c *Client) loop() {
+	var grace <-chan time.Time // 留座到期;人在时为 nil
 	for {
 		// 先尽量清空控制信箱
 		select {
@@ -218,6 +320,36 @@ func (c *Client) loop() {
 			c.handleCtrl(m)
 		case m := <-c.in:
 			c.handleIn(m)
+		case l := <-c.attach:
+			c.comeBack(l)
+		case l := <-c.lost:
+			if l != c.link {
+				continue // 早就换上新连接了
+			}
+			c.drain() // 断开前送到的消息先处理完:最后一条可能正是 /bye
+			if c.session == "" {
+				c.shutdown()
+			} else if !c.away {
+				c.leaveSeat()
+			}
+		case <-grace:
+			c.shutdown()
+		}
+		if !c.away {
+			grace = nil
+		} else if grace == nil {
+			grace = time.After(graceTime)
+		}
+	}
+}
+
+func (c *Client) drain() {
+	for {
+		select {
+		case m := <-c.in:
+			c.handleIn(m)
+		default:
+			return
 		}
 	}
 }
@@ -228,11 +360,14 @@ func (c *Client) handleCtrl(m ctrlMsg) {
 		c.partner = m.partner
 		c.lastID = m.partner.id
 		c.sysMsg("matched " + m.me + " " + m.ta + " " + cmp.Or(m.mood, "any"))
+		if c.away { // 刚配上,人却切走了
+			c.tellPartner("partner_away")
+		}
 	case ctrlPartnerLeft:
 		if c.partner == nil {
 			return // 本人已先 /skip,正在找下一个人,不必再提示
 		}
-		c.partner = nil
+		c.endChat()
 		c.sysMsg("partner_left")
 	}
 }
@@ -242,8 +377,14 @@ func (c *Client) handleIn(m inMsg) {
 		// 对方的聊天:只有 from 仍是当前 partner 才接收。
 		// 这一句就是「串话 bug」的全部修复 —— 在接收方自己的 goroutine 里原子比对,无锁。
 		if m.from == c.partner {
-			if m.typing {
-				c.sysMsg("typing")
+			if m.signal == "typing" {
+				if !c.away { // 过时就没意义了,不用补
+					c.sysMsg(m.signal)
+				}
+				return
+			}
+			if m.signal != "" {
+				c.sysMsg(m.signal)
 				return
 			}
 			c.write(append([]byte("M:"), m.data...))
@@ -251,7 +392,10 @@ func (c *Client) handleIn(m inMsg) {
 		return
 	}
 
-	// 来自本人 socket。
+	// 来自本人 socket。旧连接上迟到的消息不算数。
+	if m.link != c.link {
+		return
+	}
 	switch string(m.data) {
 	case cmdSkip, cmdNext:
 		if !c.matchBucket.take(matchRatePerSec, matchBurst) {
@@ -259,7 +403,7 @@ func (c *Client) handleIn(m inMsg) {
 			return
 		}
 		p := c.partner
-		c.partner = nil // 本地立刻断开,停止再往旧对方投递;matchmaker 负责通知旧对方
+		c.endChat() // 本地立刻断开,停止再往旧对方投递;matchmaker 负责通知旧对方
 		// 确认已受理,前端据此才切到「寻找中」。必须先于投递 matchbox,保证排在 matched 之前。
 		c.sysMsg("waiting")
 		matchbox <- mmMsg{kind: mmSkip, c: c, partner: p}
@@ -268,14 +412,22 @@ func (c *Client) handleIn(m inMsg) {
 	// 下面两条不需要限流:执行一次后状态即清空,再发是空操作;要再来一次得先经过限流的 /skip。
 	case cmdLeave:
 		if p := c.partner; p != nil {
-			c.partner = nil
+			c.endChat()
 			matchbox <- mmMsg{kind: mmLeave, c: c, partner: p}
 		}
 		return
+	case cmdAway:
+		if c.session != "" && !c.away {
+			c.leaveSeat()
+		}
+		return
+	case cmdBye:
+		c.shutdown()
+		return
 	case cmdTyping:
 		// 发得太勤就悄悄忽略,不必提示:这不是用户主动发的
-		if p := c.partner; p != nil && c.typingBucket.take(typingRatePerSec, typingBurst) {
-			p.postIn(inMsg{from: c, typing: true})
+		if c.partner != nil && c.typingBucket.take(typingRatePerSec, typingBurst) {
+			c.tellPartner("typing")
 		}
 		return
 	case cmdBlock:
@@ -305,51 +457,53 @@ func (c *Client) handleIn(m inMsg) {
 
 // ───────────────────────── 读写泵 ─────────────────────────
 
-func (c *Client) readPump() {
-	defer c.shutdown()
+func (c *Client) readPump(l *link) {
+	defer c.lostLink(l)
 
-	c.conn.SetReadLimit(maxMsgBytes)
-	c.conn.SetReadDeadline(time.Now().Add(pongWait))
-	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	l.conn.SetReadLimit(maxMsgBytes)
+	l.conn.SetReadDeadline(time.Now().Add(pongWait))
+	l.conn.SetPongHandler(func(string) error {
+		l.conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
 
 	for {
-		_, raw, err := c.conn.ReadMessage()
+		_, raw, err := l.conn.ReadMessage()
 		if err != nil {
 			return
 		}
 		// 投给自己的 loop 决定是命令还是转发;loop 卡住的唯一情形是写端卡死,那时 done 会被关。
 		select {
-		case c.in <- inMsg{data: raw}:
+		case c.in <- inMsg{data: raw, link: l}:
 		case <-c.done:
 			return
 		}
 	}
 }
 
-func (c *Client) writePump() {
+func (c *Client) writePump(l *link) {
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		ticker.Stop()
-		c.shutdown()
+		c.lostLink(l)
 	}()
 
 	for {
 		select {
 		case <-c.done:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+			l.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			l.conn.WriteMessage(websocket.CloseMessage, []byte{})
 			return
-		case b := <-c.out:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
+		case <-l.dead:
+			return
+		case b := <-l.out:
+			l.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := l.conn.WriteMessage(websocket.TextMessage, b); err != nil {
 				return
 			}
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			l.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := l.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		}
@@ -362,6 +516,7 @@ func matchmaker() {
 	var waiting []*Client                   // 等待者,每人至多出现一次
 	partners := make(map[*Client]*Client)   // 当前配对图,仅本 goroutine 访问
 	last := make(map[*Client]*Client)       // 上一个聊天对象,用于尽量不马上又配到同一个人
+	away := make(map[*Client]bool)          // 暂时不在的人:不拿去配对
 	blocks := make(map[[2]string]time.Time) // {谁, 不想遇到谁} → 到期时间
 
 	blocked := func(a, b *Client) bool {
@@ -424,21 +579,17 @@ func matchmaker() {
 		}
 	}
 
-	// enqueue 的调用方须保证 c 当前不在 waiting 里。
-	enqueue := func(c *Client) {
-		// done 总是先于投递 Gone 关闭,所以 Gone 之后才到的 Register/Skip 会在这里被拦下;
-		// 若检查之后才断开,随后的 Gone 会负责清理。
-		select {
-		case <-c.done:
-			return
-		default:
+	// find 从等待的人里给 c 挑一个,没有合适的返回 nil。
+	find := func(c *Client) *Client {
+		if away[c] {
+			return nil
 		}
 		// 在合得来的人里挑:先避开刚分开的,再让想说的遇到想听的,都一样就取等得最久的。
 		// 这些只是优先,不是条件 —— 只要有人可配就立刻配,绝不为此让人干等。
 		var pick *Client
 		best := -1
 		for _, w := range waiting {
-			if !matches(c, w) || blocked(c, w) {
+			if w == c || away[w] || !matches(c, w) || blocked(c, w) {
 				continue
 			}
 			score := moodFit(c, w)
@@ -452,9 +603,21 @@ func matchmaker() {
 				break // 不会有更合适的了
 			}
 		}
-		if pick != nil {
-			dequeue(pick)
-			pair(c, pick)
+		return pick
+	}
+
+	// enqueue 的调用方须保证 c 当前不在 waiting 里。
+	enqueue := func(c *Client) {
+		// done 总是先于投递 Gone 关闭,所以 Gone 之后才到的 Register/Skip 会在这里被拦下;
+		// 若检查之后才断开,随后的 Gone 会负责清理。
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		if o := find(c); o != nil {
+			dequeue(o)
+			pair(c, o)
 			return
 		}
 		waiting = append(waiting, c)
@@ -500,8 +663,24 @@ func matchmaker() {
 			}
 			blocks[[2]string{m.c.id, m.blockID}] = now.Add(blockTTL)
 
+		case mmAway:
+			away[m.c] = true
+
+		case mmBack:
+			delete(away, m.c)
+			// 还在排队就马上找一次;没找到则留在原来的位置
+			if slices.Contains(waiting, m.c) {
+				if o := find(m.c); o != nil {
+					dequeue(m.c)
+					dequeue(o)
+					pair(m.c, o)
+					logStatus()
+				}
+			}
+
 		case mmGone:
 			totalUsers--
+			delete(away, m.c)
 			// 计算用户从连入服务到最终彻底断开的长短
 			stayDuration := time.Since(m.c.connectTime).Round(time.Second)
 			log.Printf("[用户离开] 在树洞内总停留时长: %v", stayDuration)
@@ -675,6 +854,38 @@ func (g *connGate) enter(ip string) (leave func(), ok bool) {
 	}, true
 }
 
+// sessionTable 会话码 → 会话,供切走的人回来找自己的座位。
+type sessionTable struct {
+	mu sync.Mutex
+	m  map[string]*Client
+}
+
+var sessions = &sessionTable{m: make(map[string]*Client)}
+
+func (t *sessionTable) add(c *Client) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m[c.session] != nil {
+		return false
+	}
+	t.m[c.session] = c
+	return true
+}
+
+func (t *sessionTable) get(code string) *Client {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.m[code]
+}
+
+func (t *sessionTable) remove(c *Client) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m[c.session] == c {
+		delete(t.m, c.session)
+	}
+}
+
 func cleanupBuckets() {
 	t := time.NewTicker(ipBucketTTL)
 	defer t.Stop()
@@ -808,6 +1019,14 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
+	session := strings.Clone(q.Get("session"))
+	if len(session) < 16 || len(session) > maxIDLen {
+		session = "" // 太短的会话码可能被猜中,不接受
+	}
+	if q.Has("resume") {
+		resume(w, r, session)
+		return
+	}
 	leave, ok := gate.enter(ip)
 	if !ok {
 		http.Error(w, "Server Full", http.StatusServiceUnavailable)
@@ -824,7 +1043,10 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 		id = newID() // 没带 id 的客户端:只在本次连接内有效
 	}
 	c := &Client{
-		conn:        conn,
+		link:        newLink(conn),
+		attach:      make(chan *link),
+		lost:        make(chan *link),
+		session:     session,
 		id:          id,
 		pet:         oneOf(q.Get("pet"), pets...),
 		gender:      oneOf(q.Get("gender"), "male", "female"),
@@ -833,14 +1055,43 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 		release:     leave,
 		ctrl:        make(chan ctrlMsg, ctrlBuf),
 		in:          make(chan inMsg, inBuf),
-		out:         make(chan []byte, outBuf),
 		done:        make(chan struct{}),
 		connectTime: time.Now(), // 初始化用户接入时间
 	}
+	if c.session != "" && !sessions.add(c) {
+		c.session = "" // 会话码撞了(几乎不可能):照常聊,只是不能重连
+	}
 	matchbox <- mmMsg{kind: mmRegister, c: c} // 首次入队;先于各 goroutine 启动,保证排在 Gone 之前
-	go c.run("writePump", c.writePump)
+	l := c.link                               // loop 启动后 c.link 归它所有
 	go c.run("loop", c.loop)
-	go c.run("readPump", c.readPump)
+	c.serve(l)
+}
+
+// serve 启动一条连接的读写泵。
+func (c *Client) serve(l *link) {
+	go c.run("writePump", func() { c.writePump(l) })
+	go c.run("readPump", func() { c.readPump(l) })
+}
+
+// resume 切走的人凭会话码回来。座位已经没了就回 S:expired。
+func resume(w http.ResponseWriter, r *http.Request, session string) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("upgrade:", err)
+		return
+	}
+	l := newLink(conn)
+	if c := sessions.get(session); c != nil {
+		select {
+		case c.attach <- l:
+			c.serve(l)
+			return
+		case <-c.done:
+		}
+	}
+	conn.SetWriteDeadline(time.Now().Add(writeWait))
+	conn.WriteMessage(websocket.TextMessage, []byte("S:expired"))
+	l.close()
 }
 
 func main() {

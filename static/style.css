@@ -77,6 +77,7 @@ p,
   height: var(--height, 100dvh);
   overflow: hidden;
   container-type: size;
+  background: var(--bg); /* Safari 会按它给状态栏配色 */
 }
 #scene {
   position: absolute;
@@ -189,6 +190,12 @@ p,
   align-items: center;
   padding: calc(6px + var(--safe-t)) 10px 0 18px;
 }
+#timer {
+  color: var(--muted);
+}
+#timer.soon {
+  color: var(--focus);
+}
 .bar .link {
   margin-left: auto;
 }
@@ -241,7 +248,7 @@ p,
   text-underline-offset: 4px;
 }
 /* 盖在聊天区底边上,出现和消失时不推动内容 */
-#typing {
+#status {
   position: relative;
   z-index: 1;
   height: 30px;
@@ -249,7 +256,10 @@ p,
   padding: 0 18px;
   background: var(--bg);
 }
-#typing i {
+#status:not(.moving) i {
+  display: none;
+}
+#status i {
   display: inline-block;
   width: 4px;
   height: 4px;
@@ -257,10 +267,10 @@ p,
   background: var(--text);
   animation: dot 0.9s steps(1) infinite;
 }
-#typing i:nth-child(2) {
+#status i:nth-child(2) {
   animation-delay: 0.15s;
 }
-#typing i:nth-child(3) {
+#status i:nth-child(3) {
   animation-delay: 0.3s;
 }
 @keyframes dot {
@@ -274,7 +284,7 @@ p,
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  #typing i {
+  #status i {
     animation: none;
   }
 }
@@ -346,6 +356,33 @@ p,
   }
   .say {
     flex: none;
+  }
+}
+
+/* 手机弹出键盘:小动物缩成一条,空白收紧,把地方留给聊天 */
+@container (max-height: 500px) and (max-width: 719px) {
+  #chat .view {
+    height: calc(64px + var(--safe-t));
+  }
+  .bar {
+    padding-top: calc(10px + var(--safe-t));
+  }
+  #timer .pre {
+    display: none;
+  }
+  #log {
+    gap: 4px;
+    padding: 10px 14px;
+  }
+  #log:has(+ #status:not([hidden])) {
+    padding-bottom: 32px;
+  }
+  .note {
+    padding: 0;
+    line-height: 24px;
+  }
+  #form {
+    padding: 4px 14px 6px;
   }
 }
 
@@ -527,7 +564,7 @@ label input:focus-visible + span {
     padding: 24px 24px 36px;
   }
   #openers,
-  #typing,
+  #status,
   #form {
     padding-left: 24px;
     padding-right: 24px;
