@@ -34,15 +34,17 @@ const (
 
 	// 限流:纯标准库令牌桶。skip 和消息按连接算 —— 同一宿舍/公司共用一个出口 IP,按 IP 会误伤;
 	// 单个 IP 能开多少连接由下面三项管住。
-	matchRatePerSec = 0.5             // 发起配对/skip:每秒补 0.5 个令牌(≈10 秒 5 次)
-	matchBurst      = 5               //   突发上限 5
-	msgRatePerSec   = 3.0             // 发消息:每秒补 3 个
-	msgBurst        = 10              //   突发上限 10
-	connRatePerSec  = 1.0             // 新建连接(按 IP):每秒补 1 个
-	connBurst       = 20              //   突发上限 20
-	maxConnsPerIP   = 30              // 单个 IP 同时在线的连接数
-	defaultMaxConns = 4000            // 全站同时在线上限,按 256MB 内存估的;可用 MAX_CONNS 调整
-	ipBucketTTL     = 5 * time.Minute // 不活跃 IP 桶清理阈值
+	matchRatePerSec  = 0.5 // 发起配对/skip:每秒补 0.5 个令牌(≈10 秒 5 次)
+	matchBurst       = 5   //   突发上限 5
+	msgRatePerSec    = 3.0 // 发消息:每秒补 3 个
+	msgBurst         = 10  //   突发上限 10
+	typingRatePerSec = 1.0 // 「正在打字」:前端每 2 秒最多发一次
+	typingBurst      = 10
+	connRatePerSec   = 1.0             // 新建连接(按 IP):每秒补 1 个
+	connBurst        = 20              //   突发上限 20
+	maxConnsPerIP    = 30              // 单个 IP 同时在线的连接数
+	defaultMaxConns  = 4000            // 全站同时在线上限,按 256MB 内存估的;可用 MAX_CONNS 调整
+	ipBucketTTL      = 5 * time.Minute // 不活跃 IP 桶清理阈值
 )
 
 // 控制指令:只在「整条消息恰好等于」该命令时识别,带额外文字的仍按聊天转发。
@@ -52,6 +54,8 @@ const (
 
 	cmdLeave = "/leave" // 离开当前对方,但不重新排队(连接保留,之后可 /skip 再找人)
 	cmdBlock = "/block" // 不想再遇到最近聊过的这个人
+
+	cmdTyping = "/typing" // 正在打字;只告诉对方这件事,不含内容
 )
 
 const (
@@ -85,8 +89,9 @@ type ctrlMsg struct {
 // from == nil 表示来自本人 socket(可能是 /skip 命令或要转发的聊天);
 // from != nil 表示来自对方的聊天,需校验 from == 当前 partner 才接收(防串话)。
 type inMsg struct {
-	from *Client
-	data []byte
+	from   *Client
+	data   []byte
+	typing bool // 对方正在打字,此时 data 为空
 }
 
 // matchmaker 信箱消息。
@@ -127,8 +132,8 @@ type Client struct {
 	done    chan struct{} // 关闭即焚信号,close 一次
 	once    sync.Once
 
-	partner                *Client // 仅 loop() 访问
-	matchBucket, msgBucket bucket  // 仅 loop() 访问:限流
+	partner                              *Client // 仅 loop() 访问
+	matchBucket, msgBucket, typingBucket bucket  // 仅 loop() 访问:限流
 
 	lastID string // 仅 loop() 访问:最近聊过的人的 id,供 /block 用(只存 id,避免旧连接互相引用而无法回收)
 
@@ -237,6 +242,10 @@ func (c *Client) handleIn(m inMsg) {
 		// 对方的聊天:只有 from 仍是当前 partner 才接收。
 		// 这一句就是「串话 bug」的全部修复 —— 在接收方自己的 goroutine 里原子比对,无锁。
 		if m.from == c.partner {
+			if m.typing {
+				c.sysMsg("typing")
+				return
+			}
 			c.write(append([]byte("M:"), m.data...))
 		}
 		return
@@ -261,6 +270,12 @@ func (c *Client) handleIn(m inMsg) {
 		if p := c.partner; p != nil {
 			c.partner = nil
 			matchbox <- mmMsg{kind: mmLeave, c: c, partner: p}
+		}
+		return
+	case cmdTyping:
+		// 发得太勤就悄悄忽略,不必提示:这不是用户主动发的
+		if p := c.partner; p != nil && c.typingBucket.take(typingRatePerSec, typingBurst) {
+			p.postIn(inMsg{from: c, typing: true})
 		}
 		return
 	case cmdBlock:

@@ -462,3 +462,36 @@ func TestMatchmaker_NeverBlocksOnStuckClient(t *testing.T) {
 		t.Fatal("matchmaker blocked by a stuck client")
 	}
 }
+
+func TestTyping(t *testing.T) {
+	startMatchmaker(t)
+	a, b := join(t, "", ""), join(t, "", "")
+	received(a)
+	received(b)
+	relay := func() { // 代替 b 的 loop 处理入站
+		for len(b.in) > 0 {
+			b.handleIn(<-b.in)
+		}
+	}
+
+	say(a, cmdTyping)
+	relay()
+	wantFrames(t, "a", a)
+	wantFrames(t, "b", b, "S:typing")
+
+	for range 20 {
+		say(a, cmdTyping)
+	}
+	relay()
+	if n := len(received(b)); n >= typingBurst {
+		t.Fatalf("typing should be throttled, partner got %d", n)
+	}
+	wantFrames(t, "a", a) // 超限时不打扰打字的人
+
+	// 已经在路上的信号,对方离开后不再生效
+	a.typingBucket = bucket{}
+	say(a, cmdTyping)
+	say(b, cmdLeave)
+	relay()
+	wantFrames(t, "b", b)
+}

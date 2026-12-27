@@ -31,6 +31,8 @@ The design uses an **actor model** to avoid locks on hot paths:
 | Client → server | `/block` (exact) | never match the most recent partner again |
 | Server → client | `S:matched <mine> <theirs> <mood>` | you've been paired: the two pets (consistent on both sides) and what your partner wants tonight (`talk`/`listen`/`any`) |
 | Server → client | `S:blocked` | your `/block` was recorded |
+| Client → server | `/typing` (exact) | tell the partner you are typing (no content); throttled silently |
+| Server → client | `S:typing` | your partner is typing; clients hide it after 4 s without another |
 | Server → client | `S:waiting` | your `/skip` was accepted, looking for the next person |
 | Server → client | `S:partner_left` | your partner disconnected |
 | Server → client | `S:rate_limited` | too many requests |
