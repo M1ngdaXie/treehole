@@ -212,7 +212,7 @@
     if (why !== "me") Scene.depart();
   }
 
-  // ───────── 倒计时:平时藏着,最后 1 分钟才出现 ─────────
+  // ───────── 倒计时:一直显示但不抢眼,最后 1 分钟才变亮并提醒 ─────────
   let deadline = 0;
   let ticker = 0;
   let warned = false;
@@ -220,11 +220,12 @@
     stopTimer();
     deadline = Date.now() + TALK_MS;
     warned = false;
+    $("timer").classList.remove("soon");
+    tick();
     ticker = setInterval(tick, 500);
   }
   function stopTimer() {
     clearInterval(ticker);
-    $("timer").textContent = "";
   }
   function tick() {
     const left = Math.ceil((deadline - Date.now()) / 1000);
@@ -233,10 +234,11 @@
       showAfter("time");
       return;
     }
+    $("left").textContent = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
     if (left > 60) return;
-    $("timer").textContent = "还剩 " + left + " 秒";
     if (!warned) {
       warned = true;
+      $("timer").classList.add("soon");
       note("还有最后 1 分钟，想说的可以说了");
     }
   }
@@ -249,7 +251,10 @@
   let taAway = false;
   function refreshStatus() {
     const text = !session ? "" : !online ? "正在重新连接" : taAway ? "TA 暂时离开了，座位留 1 分钟" : taTyping ? "TA 正在打字" : "";
+    const log = $("log");
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     $("status").hidden = !text;
+    if (atEnd) log.scrollTop = log.scrollHeight; // 状态行出现时别盖住最后一条
     $("statusText").textContent = text;
     $("status").classList.toggle("moving", !taAway || !online);
     Scene.typing(taTyping && !taAway);

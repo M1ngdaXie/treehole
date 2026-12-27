@@ -77,6 +77,7 @@ p,
   height: var(--height, 100dvh);
   overflow: hidden;
   container-type: size;
+  background: var(--bg); /* Safari 会按它给状态栏配色 */
 }
 #scene {
   position: absolute;
@@ -188,6 +189,12 @@ p,
   justify-content: space-between;
   align-items: center;
   padding: calc(6px + var(--safe-t)) 10px 0 18px;
+}
+#timer {
+  color: var(--muted);
+}
+#timer.soon {
+  color: var(--focus);
 }
 .bar .link {
   margin-left: auto;
@@ -349,6 +356,33 @@ p,
   }
   .say {
     flex: none;
+  }
+}
+
+/* 手机弹出键盘:小动物缩成一条,空白收紧,把地方留给聊天 */
+@container (max-height: 500px) and (max-width: 719px) {
+  #chat .view {
+    height: calc(64px + var(--safe-t));
+  }
+  .bar {
+    padding-top: calc(10px + var(--safe-t));
+  }
+  #timer .pre {
+    display: none;
+  }
+  #log {
+    gap: 4px;
+    padding: 10px 14px;
+  }
+  #log:has(+ #status:not([hidden])) {
+    padding-bottom: 32px;
+  }
+  .note {
+    padding: 0;
+    line-height: 24px;
+  }
+  #form {
+    padding: 4px 14px 6px;
   }
 }
 
