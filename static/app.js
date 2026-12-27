@@ -35,6 +35,19 @@
     save(sessionStorage, "yehua-id", tabId);
   }
 
+  // 今晚想做什么。每晚心情不同,所以不保存
+  const mood = () => document.querySelector("input[name=mood]:checked")?.value ?? "";
+  const OPENERS = {
+    talk: ["能听我说件事吗", "今天有点难过", "我睡不着，你呢"],
+    listen: ["今天过得怎么样", "想说什么都行，我在听", "慢慢说，不着急"],
+    "": ["你也睡不着吗", "今天有遇到什么好事吗", "随便说点什么吧"],
+  };
+  function introduce(theirs) {
+    if (theirs === "talk") return mood() === "talk" ? "\nTA 也有话想说，你们可以轮着来" : "\nTA 今晚想说说心事";
+    if (theirs === "listen") return "\nTA 今晚想听人说说";
+    return "";
+  }
+
   const myPet = () => prefs.pet || "calico";
   const hostPet = () => (myPet() === "golden" ? "calico" : "golden"); // 首页上陪着的那只
 
@@ -67,17 +80,18 @@
     }, 30000);
   }
 
-  function showChat(me, ta) {
+  function showChat(me, ta, theirs) {
     pair = { me, ta };
     $("log").textContent = "";
     $("input").value = "";
     fitInput();
     $("openers").hidden = false;
+    document.querySelectorAll(".say").forEach((b, i) => (b.textContent = OPENERS[mood()][i]));
     resetLeave();
     const view = show("chat");
     Scene.show(view, { layout: "chat", me, ta: null });
     Scene.arrive(ta);
-    note(`有人坐下来了\n这次你是${PETS[me].name}，TA 是${PETS[ta].name}`);
+    note(`有人坐下来了\n这次你是${PETS[me].name}，TA 是${PETS[ta].name}${introduce(theirs)}`);
     startTimer();
     if (document.hidden) document.title = "有人来了 · 夜话";
     // 手机上不自动弹键盘,免得盖住开场白
@@ -89,6 +103,7 @@
     ta: ["TA 先走了", "说过的话没有留下\n能说出来，就很好"],
     time: ["15 分钟到了", "说过的话没有留下\n能说出来，就很好"],
     lost: ["连接断了", "可能是网络不太好"],
+    refused: ["没连上", "可能是人太多，或者网络不太好\n过一会儿再试试"],
   };
   function showAfter(why) {
     stopTimer();
@@ -97,7 +112,7 @@
     $("afterTitle").textContent = AFTER[why][0];
     $("afterText").textContent = AFTER[why][1];
     $("again").disabled = false;
-    $("block").hidden = why === "lost";
+    $("block").hidden = why === "lost" || why === "refused";
     $("block").disabled = false;
     $("block").innerHTML = "<u>不想再遇到 TA</u>";
     const view = show("after");
@@ -198,15 +213,18 @@
     showWait();
     const q = new URLSearchParams({ secret: SECRET, id: tabId });
     for (const k of ["gender", "seeking", "pet"]) if (prefs[k]) q.set(k, prefs[k]);
+    if (mood()) q.set("mood", mood());
     const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws?" + q);
     ws = sock;
+    let opened = false;
+    sock.onopen = () => (opened = true);
     sock.onmessage = (e) => {
       if (ws === sock) receive(String(e.data));
     };
     sock.onclose = () => {
       if (ws !== sock) return;
       ws = null;
-      if (stage === "wait" || stage === "chat") showAfter("lost");
+      if (stage === "wait" || stage === "chat") showAfter(opened ? "lost" : "refused");
     };
   }
 
@@ -222,11 +240,11 @@
       }
       return;
     }
-    const [kind, me, ta] = raw.slice(2).split(" ");
+    const [kind, me, ta, theirs] = raw.slice(2).split(" ");
     if (kind === "matched") {
       helped = {};
       const known = (p, or) => (Object.hasOwn(PETS, p || "") ? p : or);
-      showChat(known(me, myPet()), known(ta, hostPet()));
+      showChat(known(me, myPet()), known(ta, hostPet()), theirs);
     } else if (kind === "waiting") {
       showWait();
     } else if (kind === "partner_left") {

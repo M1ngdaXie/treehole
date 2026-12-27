@@ -8,7 +8,7 @@ An anonymous "tree hole" chat backend that pairs two random strangers for an eph
 - They can chat anonymously — no accounts, no history
 - The server **never stores messages**: each message is relayed once between the two paired connections and dropped
 - Users can set a gender and who they want to meet (anyone / opposite / same); a pair forms only if **both** sides' preferences are met, and "anyone" never overrides the other side's preference
-- Matching prefers someone other than your last partner, but re-pairs you immediately if nobody else fits
+- Matching prefers someone other than your last partner, then a talker with a listener, then whoever waited longest. These are preferences only: nobody waits because of them
 - Either user can `/skip` to leave and be re-queued for a new match
 - No database, no Redis — all pairing state lives in memory
 
@@ -29,14 +29,14 @@ The design uses an **actor model** to avoid locks on hot paths:
 | Client → server | `/skip` (exact) | leave current partner and re-queue |
 | Client → server | `/leave` (exact) | leave current partner, stay connected without queueing |
 | Client → server | `/block` (exact) | never match the most recent partner again |
-| Server → client | `S:matched <mine> <theirs>` | you've been paired; the two pets, consistent on both sides |
+| Server → client | `S:matched <mine> <theirs> <mood>` | you've been paired: the two pets (consistent on both sides) and what your partner wants tonight (`talk`/`listen`/`any`) |
 | Server → client | `S:blocked` | your `/block` was recorded |
 | Server → client | `S:waiting` | your `/skip` was accepted, looking for the next person |
 | Server → client | `S:partner_left` | your partner disconnected |
 | Server → client | `S:rate_limited` | too many requests |
 | Server → client | `M:<text>` | message from your partner |
 
-Handshake query: `secret`, `gender` (`male`/`female`), `seeking` (`opposite`/`same`), `pet` (a key of `pets` in main.go), `id` (random per browser tab, used only for `/block`). All but `secret` are optional.
+Handshake query: `secret`, `gender` (`male`/`female`), `seeking` (`opposite`/`same`), `mood` (`talk`/`listen`), `pet` (a key of `pets` in main.go), `id` (random per browser tab, used only for `/block`). All but `secret` are optional.
 
 Blocks live in memory for 24 hours and are keyed by the tab's random `id`, so closing the tab resets that person's identity. The `id` is never logged or sent to the partner.
 
@@ -78,11 +78,21 @@ go mod tidy         # sync dependencies
 
 ## Rate limiting
 
-Two per-IP token buckets guard match/skip requests and chat messages. Over-limit sends `S:rate_limited` and does not disconnect. Idle IP buckets are evicted after 5 minutes.
+Chat messages (3/s, burst 10) and `/skip` (0.5/s, burst 5) are limited per connection; going over sends `S:rate_limited` without disconnecting. New connections are limited per IP (1/s, burst 20; 30 at once), and the whole server takes at most `MAX_CONNS`. Refused connections get HTTP 429 or 503.
+
+| Env var | Default | |
+|---|---|---|
+| `CLIENT_IP_HEADER` | none | Header your proxy sets to the real client IP: `Fly-Client-IP` on Fly.io, usually `X-Real-IP` behind nginx. Must be one the proxy overwrites; never `X-Forwarded-For`. Behind a proxy without it, per-IP limits are off |
+| `MAX_CONNS` | 4000 | Sized for 256 MB (about 25 KB per connection, plus headroom) |
+| `WS_SECRET` | `Mingda2026` | Must match `SECRET` in `static/app.js` |
+
+## Failure isolation
+
+A panic in one connection drops only that connection, and a panic while matching drops only that message. The matchmaker never blocks on a client, so a frozen phone cannot stall others. Someone who loses signal is detected within 45 seconds and their partner is told.
 
 ## Deployment
 
-Multi-stage [Dockerfile](Dockerfile) (Go 1.23-alpine → alpine:3.20 runtime, static binary) and [fly.toml](fly.toml) targeting Fly.io (`app: yehua-treehole`, region `nrt`).
+Multi-stage [Dockerfile](Dockerfile) (Go 1.27-alpine → alpine:3.23 runtime, static binary) and [fly.toml](fly.toml) targeting Fly.io (`app: yehua-treehole`, region `nrt`).
 
 **In-memory pairing does not survive horizontal scaling** — keep it single-machine.
 
@@ -90,4 +100,4 @@ Multi-stage [Dockerfile](Dockerfile) (Go 1.23-alpine → alpine:3.20 runtime, st
 
 - The WebSocket handshake is gated on a shared static secret (`secret=Mingda2026`) — a public-scan deterrent only, not real auth.
 - `checkOrigin` allows same-host, `*.fly.dev`, localhost, and entries from `ALLOWED_ORIGIN` env var (comma-separated).
-- IP-based rate limiting is easily bypassed via NAT/IP rotation. Abuse governance (reporting, ban lists, device fingerprinting) is an open problem.
+- Per-IP limits can still be bypassed by rotating IPs. Abuse governance (reporting, ban lists, device fingerprinting) is an open problem.

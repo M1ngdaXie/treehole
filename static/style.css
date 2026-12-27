@@ -171,6 +171,13 @@ p,
   }
 }
 
+#mood {
+  margin: 0 4px 6px;
+}
+#mood legend {
+  padding-bottom: 6px;
+}
+
 /* ---- 聊天 ---- */
 #chat .view {
   flex: none;
@@ -306,7 +313,8 @@ p,
 
 /* 极矮的窗口:收起副标题,给小动物留位置 */
 @container (max-height: 500px) and (max-width: 719px) {
-  .words p {
+  .words p,
+  #mood legend {
     display: none;
   }
 }

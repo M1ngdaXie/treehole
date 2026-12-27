@@ -7,18 +7,18 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 这些测试直接驱动 matchmaker,不开网络、不起 loop goroutine:由测试自己决定
 // 每个 client 何时处理控制信箱,因此能稳定重现「指令与配对通知交错」的时序。
 
-// startMatchmaker 用全新的无缓冲 matchbox 和限流桶起一个 matchmaker,测试之间互不影响。
+// startMatchmaker 用全新的无缓冲 matchbox 起一个 matchmaker,测试之间互不影响。
 // 返回的 stop 会等它完全退出(可重复调用)。
 func startMatchmaker(t *testing.T) (stop func()) {
 	t.Helper()
 	old, box := matchbox, make(chan mmMsg)
 	matchbox = box
-	matchLimiter = newLimiter(matchRatePerSec, matchBurst)
 	exited := make(chan struct{})
 	go func() { matchmaker(); close(exited) }()
 	flush() // 确认 matchmaker 已经读取了新的 matchbox
@@ -41,7 +41,6 @@ func flush() { matchbox <- mmMsg{kind: -1} }
 
 func newTestClient(t *testing.T, gender, seeking string) *Client {
 	return &Client{
-		ip:      t.Name(),
 		id:      newID(),
 		gender:  gender,
 		seeking: seeking,
@@ -184,7 +183,7 @@ func TestSkip_RateLimitedKeepsPartner(t *testing.T) {
 	a, b := join(t, "", ""), join(t, "", "")
 	received(a)
 	received(b)
-	for matchLimiter.allow(a.ip) {
+	for a.matchBucket.take(matchRatePerSec, matchBurst) {
 	}
 	skip(a)
 	wantFrames(t, "a", a, "S:rate_limited")
@@ -230,8 +229,8 @@ func TestMatches(t *testing.T) {
 	}
 }
 
-// 页面承诺「没有记录」:配对日志不得出现任何一方的 IP。
-func TestMatchmaker_LogsNoIP(t *testing.T) {
+// 页面承诺「没有记录」:日志不得出现能认出人的标识(Client 本身已不保存 IP)。
+func TestMatchmaker_LogsNoID(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	defer log.SetOutput(os.Stderr)
@@ -248,8 +247,8 @@ func TestMatchmaker_LogsNoIP(t *testing.T) {
 	if buf.Len() == 0 {
 		t.Fatal("expected some log output")
 	}
-	if strings.Contains(buf.String(), a.ip) {
-		t.Fatalf("log leaks client IP:\n%s", buf.String())
+	if strings.Contains(buf.String(), a.id) {
+		t.Fatalf("log leaks client id:\n%s", buf.String())
 	}
 }
 
@@ -356,7 +355,7 @@ func TestPets_BothSidesAgree(t *testing.T) {
 		t.Fatalf("waiting client should be %s, got %s", defaultPet, ma.me)
 	}
 	a.handleCtrl(ma)
-	if got, want := string(<-a.out), "S:matched "+ma.me+" "+ma.ta; got != want {
+	if got, want := string(<-a.out), "S:matched "+ma.me+" "+ma.ta+" any"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
@@ -375,5 +374,91 @@ func TestPets_Assign(t *testing.T) {
 	}
 	if w, n := assignPets("golden", "golden"); w != "golden" || n != "golden" {
 		t.Fatalf("explicit choices must be kept, got %s/%s", w, n)
+	}
+}
+
+func joinMood(t *testing.T, mood string) *Client {
+	c := newTestClient(t, "", "")
+	c.mood = mood
+	matchbox <- mmMsg{kind: mmRegister, c: c}
+	flush()
+	return c
+}
+
+// queued 造出一个「都在等、但彼此配不上」的队列:用屏蔽关系隔开,再逐个加入。
+func queued(t *testing.T, moods ...string) []*Client {
+	var cs []*Client
+	for _, m := range moods {
+		c := newTestClient(t, "", "")
+		c.mood = m
+		for _, o := range cs {
+			matchbox <- mmMsg{kind: mmBlock, c: c, blockID: o.id}
+		}
+		matchbox <- mmMsg{kind: mmRegister, c: c}
+		flush()
+		cs = append(cs, c)
+	}
+	return cs
+}
+
+func TestMood_TalkMeetsListen(t *testing.T) {
+	startMatchmaker(t)
+	q := queued(t, "talk", "", "listen")
+	a := joinMood(t, "talk")
+	m := <-a.ctrl
+	if m.partner != q[2] {
+		t.Fatalf("talker should get the listener even though others waited longer, got mood %q", m.partner.mood)
+	}
+	if m.mood != "listen" {
+		t.Fatalf("partner mood = %q, want listen", m.mood)
+	}
+}
+
+func TestMood_NeverMakesAnyoneWait(t *testing.T) {
+	for _, mood := range []string{"talk", "listen", ""} {
+		startMatchmaker(t)
+		a, b := joinMood(t, mood), joinMood(t, mood)
+		wantFrames(t, "a", a, "S:matched")
+		wantFrames(t, "b", b, "S:matched")
+	}
+}
+
+func TestMood_TiesGoToLongestWaiting(t *testing.T) {
+	startMatchmaker(t)
+	q := queued(t, "listen", "listen")
+	a := joinMood(t, "talk")
+	if m := <-a.ctrl; m.partner != q[0] {
+		t.Fatal("should pick whoever waited longest")
+	}
+}
+
+// 中枢处理某条消息时出错,只丢这一条,其他人照常配对。
+func TestMatchmaker_SurvivesPanic(t *testing.T) {
+	startMatchmaker(t)
+	matchbox <- mmMsg{kind: mmRegister} // c 为 nil,必然 panic
+	flush()
+	a, b := join(t, "", ""), join(t, "", "")
+	wantFrames(t, "a", a, "S:matched")
+	wantFrames(t, "b", b, "S:matched")
+}
+
+// 一个人彻底卡死(什么都不处理),中枢也不能被他堵住。
+func TestMatchmaker_NeverBlocksOnStuckClient(t *testing.T) {
+	startMatchmaker(t)
+	stuck := join(t, "", "")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range ctrlBuf * 5 {
+			c := join(t, "", "")
+			leave(c)
+			matchbox <- mmMsg{kind: mmSkip, c: stuck}
+			flush()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("matchmaker blocked by a stuck client")
 	}
 }
