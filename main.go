@@ -1,15 +1,19 @@
 package main
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"log"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,19 +24,24 @@ import (
 // ---- 调参 ----
 const (
 	writeWait   = 10 * time.Second // 单次写超时
-	pongWait    = 60 * time.Second // 多久没收到 pong 判定掉线
-	pingPeriod  = 50 * time.Second // 心跳间隔(必须 < pongWait)
+	pongWait    = 45 * time.Second // 多久没收到 pong 判定掉线(断网的人最多占着对方这么久)
+	pingPeriod  = 20 * time.Second // 心跳间隔(必须 < pongWait)
 	maxMsgBytes = 4096
 
 	ctrlBuf = 8  // 控制信箱缓冲:控制消息低频,8 足够,正常永不溢出
 	inBuf   = 32 // 入站信箱缓冲(socket 字节 + 对方聊天)
 	outBuf  = 32 // 出站信箱缓冲(写回本连接)
 
-	// 限流:纯标准库令牌桶
+	// 限流:纯标准库令牌桶。skip 和消息按连接算 —— 同一宿舍/公司共用一个出口 IP,按 IP 会误伤;
+	// 单个 IP 能开多少连接由下面三项管住。
 	matchRatePerSec = 0.5             // 发起配对/skip:每秒补 0.5 个令牌(≈10 秒 5 次)
 	matchBurst      = 5               //   突发上限 5
 	msgRatePerSec   = 3.0             // 发消息:每秒补 3 个
 	msgBurst        = 10              //   突发上限 10
+	connRatePerSec  = 1.0             // 新建连接(按 IP):每秒补 1 个
+	connBurst       = 20              //   突发上限 20
+	maxConnsPerIP   = 30              // 单个 IP 同时在线的连接数
+	defaultMaxConns = 4000            // 全站同时在线上限,按 256MB 内存估的;可用 MAX_CONNS 调整
 	ipBucketTTL     = 5 * time.Minute // 不活跃 IP 桶清理阈值
 )
 
@@ -68,6 +77,7 @@ const (
 type ctrlMsg struct {
 	kind    ctrlKind
 	partner *Client // 仅 ctrlMatched 用
+	mood    string  // 仅 ctrlMatched 用:对方今晚想做什么
 	me, ta  string  // 仅 ctrlMatched 用:本人与对方的小动物
 }
 
@@ -105,19 +115,22 @@ var matchbox = make(chan mmMsg, 256) // matchmaker 唯一入口;FIFO 保证 Gone
 // partner 是私有状态,只有本人的 loop() 读写 —— 不需要任何锁。
 type Client struct {
 	conn    *websocket.Conn
-	ip      string        // 限流键
 	gender  string        // "male" | "female" | ""
 	seeking string        // "opposite" | "same" | "" (空==随便)
 	id      string        // 浏览器标签页自带的随机串,只用于「不想再遇到」;不写日志、不告诉对方
 	pet     string        // 自选的小动物;空 == 由服务器分配
+	mood    string        // 今晚想:"talk" 说 | "listen" 听 | "" 随便
+	release func()        // 归还连接名额,shutdown 时调用一次
 	ctrl    chan ctrlMsg  // 控制信箱(matchmaker 投)
 	in      chan inMsg    // 入站信箱(自己的 readPump + 对方的聊天)
 	out     chan []byte   // 出站信箱(writePump 抽干写回连接)
 	done    chan struct{} // 关闭即焚信号,close 一次
 	once    sync.Once
 
-	partner *Client // 仅 loop() 访问
-	lastID  string  // 仅 loop() 访问:最近聊过的人的 id,供 /block 用(只存 id,避免旧连接互相引用而无法回收)
+	partner                *Client // 仅 loop() 访问
+	matchBucket, msgBucket bucket  // 仅 loop() 访问:限流
+
+	lastID string // 仅 loop() 访问:最近聊过的人的 id,供 /block 用(只存 id,避免旧连接互相引用而无法回收)
 
 	connectTime time.Time // 统计：记录连接建立的时间
 }
@@ -128,9 +141,24 @@ func (c *Client) shutdown() {
 	c.once.Do(func() {
 		close(c.done)
 		// 异步投 Gone:不在 Once 内阻塞;matchmaker 永不阻塞,会很快抽干。
-		go func() { matchbox <- mmMsg{kind: mmGone, c: c} }()
+		go func() {
+			matchbox <- mmMsg{kind: mmGone, c: c}
+			c.release()
+		}()
 		go c.conn.Close() // 关连接可能阻塞在 I/O,放独立 goroutine
 	})
+}
+
+// run 跑本连接的一个 goroutine。Go 里任何一个 goroutine panic 都会让整个进程退出,
+// 所以在这里兜住:出错的只断开他自己,不影响其他人。
+func (c *Client) run(name string, f func()) {
+	defer func() {
+		if e := recover(); e != nil {
+			log.Printf("[异常] %s: %v\n%s", name, e, debug.Stack())
+			c.shutdown()
+		}
+	}()
+	f()
 }
 
 // sendCtrl 由 matchmaker 调用,非阻塞 —— 中枢永不阻塞,这是全局防死锁的关键。
@@ -194,7 +222,7 @@ func (c *Client) handleCtrl(m ctrlMsg) {
 	case ctrlMatched:
 		c.partner = m.partner
 		c.lastID = m.partner.id
-		c.sysMsg("matched " + m.me + " " + m.ta)
+		c.sysMsg("matched " + m.me + " " + m.ta + " " + cmp.Or(m.mood, "any"))
 	case ctrlPartnerLeft:
 		if c.partner == nil {
 			return // 本人已先 /skip,正在找下一个人,不必再提示
@@ -217,7 +245,7 @@ func (c *Client) handleIn(m inMsg) {
 	// 来自本人 socket。
 	switch string(m.data) {
 	case cmdSkip, cmdNext:
-		if !matchLimiter.allow(c.ip) {
+		if !c.matchBucket.take(matchRatePerSec, matchBurst) {
 			c.sysMsg("rate_limited")
 			return
 		}
@@ -245,7 +273,7 @@ func (c *Client) handleIn(m inMsg) {
 	}
 
 	// 普通聊天:过发消息限流后转发给对方。
-	if !msgLimiter.allow(c.ip) {
+	if !c.msgBucket.take(msgRatePerSec, msgBurst) {
 		c.sysMsg("rate_limited")
 		return
 	}
@@ -368,8 +396,8 @@ func matchmaker() {
 		log.Println("[配对成功]")
 
 		oPet, cPet := assignPets(o.pet, c.pet)
-		c.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: o, me: cPet, ta: oPet})
-		o.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: c, me: oPet, ta: cPet})
+		c.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: o, me: cPet, ta: oPet, mood: o.mood})
+		o.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: c, me: oPet, ta: cPet, mood: c.mood})
 	}
 
 	dequeue := func(c *Client) {
@@ -390,18 +418,23 @@ func matchmaker() {
 			return
 		default:
 		}
-		// 优先配给等得最久且不是刚分开的人;只剩刚分开的人时也立刻配,绝不为此让人干等。
+		// 在合得来的人里挑:先避开刚分开的,再让想说的遇到想听的,都一样就取等得最久的。
+		// 这些只是优先,不是条件 —— 只要有人可配就立刻配,绝不为此让人干等。
 		var pick *Client
+		best := -1
 		for _, w := range waiting {
 			if !matches(c, w) || blocked(c, w) {
 				continue
 			}
+			score := moodFit(c, w)
 			if last[c] != w && last[w] != c {
-				pick = w
-				break
+				score += 3 // 换个新人比心情对得上更重要
 			}
-			if pick == nil {
-				pick = w
+			if score > best {
+				pick, best = w, score
+			}
+			if best == 5 {
+				break // 不会有更合适的了
 			}
 		}
 		if pick != nil {
@@ -413,7 +446,13 @@ func matchmaker() {
 		log.Printf("队列当前等待人数 %d", len(waiting))
 	}
 
-	for m := range matchbox {
+	handle := func(m mmMsg) {
+		// 中枢只有一个,它停了全站就停了:一条消息出错只丢这一条。
+		defer func() {
+			if e := recover(); e != nil {
+				log.Printf("[异常] matchmaker: %v\n%s", e, debug.Stack())
+			}
+		}()
 		switch m.kind {
 		case mmRegister:
 			totalUsers++
@@ -424,7 +463,7 @@ func matchmaker() {
 		case mmSkip:
 			log.Println("[用户指令] 触发了 /skip 换人机制")
 			if p := partners[m.c]; p != nil && p != m.partner {
-				break // 指令发出时新配对的通知还在路上:他要换掉的不是这个人,保留新配对
+				return // 指令发出时新配对的通知还在路上:他要换掉的不是这个人,保留新配对
 			}
 			unpair(m.c)
 			dequeue(m.c) // 等待中重复 /skip:先出队,避免重复入队或配到自己
@@ -458,6 +497,9 @@ func matchmaker() {
 			logStatus()
 		}
 	}
+	for m := range matchbox {
+		handle(m)
+	}
 }
 
 // assignPets 决定这一对各是哪只小动物。自选的优先;没选的话,等的人是默认的三花
@@ -481,6 +523,17 @@ func randomPetExcept(p string) string {
 			return q
 		}
 	}
+}
+
+// moodFit 给两人今晚的心情打分:一个想说一个想听最好(2),有一方随便次之(1),撞在一起最后(0)。
+func moodFit(a, b *Client) int {
+	switch {
+	case a.mood == "" || b.mood == "":
+		return 1
+	case a.mood != b.mood:
+		return 2
+	}
+	return 0
 }
 
 // matches 要求双方的偏好都被满足;「随便」只代表自己不挑,不能越过对方的偏好。
@@ -512,6 +565,22 @@ type bucket struct {
 	last   time.Time
 }
 
+// take 取一个令牌。零值即满桶。
+func (b *bucket) take(rate, burst float64) bool {
+	now := time.Now()
+	if b.last.IsZero() {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+now.Sub(b.last).Seconds()*rate)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
 type limiter struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
@@ -526,22 +595,12 @@ func newLimiter(rate, burst float64) *limiter {
 func (l *limiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now()
 	b := l.buckets[key]
 	if b == nil {
-		b = &bucket{tokens: l.burst, last: now}
+		b = &bucket{}
 		l.buckets[key] = b
 	}
-	b.tokens += now.Sub(b.last).Seconds() * l.rate
-	if b.tokens > l.burst {
-		b.tokens = l.burst
-	}
-	b.last = now
-	if b.tokens >= 1 {
-		b.tokens--
-		return true
-	}
-	return false
+	return b.take(l.rate, l.burst)
 }
 
 func (l *limiter) cleanup() {
@@ -556,25 +615,66 @@ func (l *limiter) cleanup() {
 }
 
 var (
-	matchLimiter = newLimiter(matchRatePerSec, matchBurst)
-	msgLimiter   = newLimiter(msgRatePerSec, msgBurst)
+	connLimiter = newLimiter(connRatePerSec, connBurst)
+	gate        = newConnGate(maxConns())
 )
+
+func maxConns() int {
+	if n, err := strconv.Atoi(os.Getenv("MAX_CONNS")); err == nil && n > 0 {
+		return n
+	}
+	return defaultMaxConns
+}
+
+// connGate 管同时在线的连接数。满了就拒绝新来的,保住已经在聊的人,而不是内存耗尽大家一起断。
+type connGate struct {
+	mu    sync.Mutex
+	total int
+	max   int
+	perIP map[string]int
+}
+
+func newConnGate(max int) *connGate { return &connGate{max: max, perIP: make(map[string]int)} }
+
+// enter 占一个名额;ip 为空表示不知道真实 IP,只算总数。返回的 leave 必须恰好调用一次。
+func (g *connGate) enter(ip string) (leave func(), ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.total >= g.max || (ip != "" && g.perIP[ip] >= maxConnsPerIP) {
+		return nil, false
+	}
+	g.total++
+	if ip != "" {
+		g.perIP[ip]++
+	}
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.total--
+		if ip == "" {
+			return
+		}
+		if g.perIP[ip]--; g.perIP[ip] == 0 {
+			delete(g.perIP, ip)
+		}
+	}, true
+}
 
 func cleanupBuckets() {
 	t := time.NewTicker(ipBucketTTL)
 	defer t.Stop()
 	for range t.C {
-		matchLimiter.cleanup()
-		msgLimiter.cleanup()
+		connLimiter.cleanup()
 	}
 }
 
 // ───────────────────────── 跨域 / IP ─────────────────────────
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	CheckOrigin:     checkOrigin,
+	ReadBufferSize:   1024,
+	WriteBufferSize:  1024,
+	CheckOrigin:      checkOrigin,
+	HandshakeTimeout: 10 * time.Second,
 }
 
 var allowedOrigins = parseAllowedOrigins(os.Getenv("ALLOWED_ORIGIN"))
@@ -623,24 +723,47 @@ func hostnameOnly(host string) string {
 	return host
 }
 
-// clientIP 取限流键。上了反代会读 X-Forwarded-For / X-Real-IP 首段;否则用 RemoteAddr。
+// clientIPHeader 是反向代理写入真实 IP 的请求头,由部署环境指定(Fly.io 用 Fly-Client-IP,
+// nginx 一般用 X-Real-IP)。必须是代理会覆盖的头:X-Forwarded-For 的首段客户端可以随便伪造。
+var clientIPHeader = os.Getenv("CLIENT_IP_HEADER")
+
+// clientIP 取限流用的 IP。IPv6 按 /64 算,因为一个用户就能用整段。
+// 如果请求来自内网而又拿不到真实 IP(反代没配好),返回空、不按 IP 限制 ——
+// 否则所有人会被当成同一个 IP 一起挡在门外。
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i != -1 {
-			return strings.TrimSpace(xff[:i])
+	if clientIPHeader != "" {
+		if a, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get(clientIPHeader))); err == nil {
+			return ipKey(a)
 		}
-		return strings.TrimSpace(xff)
 	}
-	if xr := r.Header.Get("X-Real-IP"); xr != "" {
-		return strings.TrimSpace(xr)
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return ""
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
+	if a := ap.Addr().Unmap(); !a.IsPrivate() && !a.IsLoopback() && !a.IsLinkLocalUnicast() {
+		return ipKey(a)
 	}
-	return r.RemoteAddr
+	return ""
+}
+
+func ipKey(a netip.Addr) string {
+	a = a.Unmap().WithZone("")
+	if a.Is6() {
+		p, _ := a.Prefix(64)
+		return p.String()
+	}
+	return a.String()
 }
 
 // ───────────────────────── HTTP ─────────────────────────
+
+// oneOf 返回 allowed 中与 v 相同的那个,都不是则返回空。
+func oneOf(v string, allowed ...string) string {
+	if i := slices.Index(allowed, v); i >= 0 {
+		return allowed[i]
+	}
+	return ""
+}
 
 func newID() string {
 	b := make([]byte, 16)
@@ -651,51 +774,58 @@ func newID() string {
 func serveWs(w http.ResponseWriter, r *http.Request) {
 	// ──────────────────────── 核心公网防线 ────────────────────────
 	// 从 URL 的 Query 参数中提取我们约定的暗号 "secret"
-	secret := r.URL.Query().Get("secret")
-	gender := r.URL.Query().Get("gender")
-	seeking := r.URL.Query().Get("seeking")
+	q := r.URL.Query()
+	secret := q.Get("secret")
 	wssecret := os.Getenv("WS_SECRET")
 	if wssecret == "" {
 		wssecret = "Mingda2026"
 	}
 	// 如果暗号不匹配，在门口直接熔断，返回 403 并不给升级 WebSocket 的机会
 	if secret != wssecret {
-		log.Printf("[拦截公网盲扫] 拒绝来自 IP: %s 的未授权握手探测", clientIP(r))
+		log.Printf("[拦截公网盲扫] 拒绝未授权的握手")
 		http.Error(w, "Unauthorized Access", http.StatusForbidden)
 		return
 	}
 	// ─────────────────────────────────────────────────────────────
 
+	ip := clientIP(r)
+	if ip != "" && !connLimiter.allow(ip) {
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return
+	}
+	leave, ok := gate.enter(ip)
+	if !ok {
+		http.Error(w, "Server Full", http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		leave()
 		log.Println("upgrade:", err)
 		return
 	}
-	pet := r.URL.Query().Get("pet")
-	if !slices.Contains(pets, pet) {
-		pet = ""
-	}
-	id := r.URL.Query().Get("id")
+	id := strings.Clone(q.Get("id")) // 复制,别让整条 URL 跟着连接一直占内存
 	if id == "" || len(id) > maxIDLen {
 		id = newID() // 没带 id 的客户端:只在本次连接内有效
 	}
 	c := &Client{
 		conn:        conn,
 		id:          id,
-		pet:         pet,
-		ip:          clientIP(r),
-		gender:      gender,
-		seeking:     seeking,
+		pet:         oneOf(q.Get("pet"), pets...),
+		gender:      oneOf(q.Get("gender"), "male", "female"),
+		seeking:     oneOf(q.Get("seeking"), "opposite", "same"),
+		mood:        oneOf(q.Get("mood"), "talk", "listen"),
+		release:     leave,
 		ctrl:        make(chan ctrlMsg, ctrlBuf),
 		in:          make(chan inMsg, inBuf),
 		out:         make(chan []byte, outBuf),
 		done:        make(chan struct{}),
 		connectTime: time.Now(), // 初始化用户接入时间
 	}
-	go c.writePump()
-	go c.loop()
-	go c.readPump()
-	matchbox <- mmMsg{kind: mmRegister, c: c} // 首次入队
+	matchbox <- mmMsg{kind: mmRegister, c: c} // 首次入队;先于各 goroutine 启动,保证排在 Gone 之前
+	go c.run("writePump", c.writePump)
+	go c.run("loop", c.loop)
+	go c.run("readPump", c.readPump)
 }
 
 func main() {
@@ -726,5 +856,14 @@ func main() {
 	}
 	addr := ":" + port
 	log.Println("夜话服务启动于 http://localhost" + addr)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	srv := &http.Server{
+		Addr: addr,
+		// 不给慢吞吞或超大的请求占着连接的机会。升级成 WebSocket 后这些超时不再生效,由心跳接管。
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	log.Fatal(srv.ListenAndServe())
 }

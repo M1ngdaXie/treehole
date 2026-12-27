@@ -23,6 +23,14 @@
         </div>
         <div class="view"></div>
         <div class="actions">
+          <fieldset id="mood">
+            <legend>今晚你想</legend>
+            <div class="seg">
+              <label><input type="radio" name="mood" value="talk" /><span>说说心事</span></label>
+              <label><input type="radio" name="mood" value="listen" /><span>听人说说</span></label>
+              <label><input type="radio" name="mood" value="" checked /><span>随便聊聊</span></label>
+            </div>
+          </fieldset>
           <button id="start" class="btn main">找个人说说</button>
           <button id="openSettings" class="link"><span id="prefs"></span> <u>设置</u></button>
         </div>
@@ -49,9 +57,9 @@
         <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="聊天内容"></div>
         <div id="openers">
           <p>不知道怎么开口，点一句就发</p>
-          <button class="btn say">今天有点难过</button>
-          <button class="btn say">能听我说件事吗</button>
-          <button class="btn say">我睡不着，你呢</button>
+          <button class="btn say"></button>
+          <button class="btn say"></button>
+          <button class="btn say"></button>
         </div>
         <form id="form">
           <textarea id="input" rows="1" maxlength="500" placeholder="慢慢说，不着急" aria-label="输入消息" enterkeyhint="send" autocomplete="off"></textarea>

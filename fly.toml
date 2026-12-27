@@ -11,7 +11,10 @@ primary_region = 'nrt'
 
 [env]
   PORT = '8080'
-  TRUST_PROXY = '1'
+  CLIENT_IP_HEADER = 'Fly-Client-IP'
+  # 下面两项按 256MB 内存估算,换大机器时一起调大(2GB:MAX_CONNS 20000,GOMEMLIMIT 1700MiB)
+  MAX_CONNS = '4000'
+  GOMEMLIMIT = '200MiB'
 
 [http_service]
   internal_port = 8080
