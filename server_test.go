@@ -116,7 +116,7 @@ func TestIsolation_PanicOnlyDropsThatConnection(t *testing.T) {
 	}
 	defer x.Close()
 	released := make(chan bool, 1)
-	c := &Client{conn: <-conn, done: make(chan struct{}), release: func() { released <- true }}
+	c := &Client{link: newLink(<-conn), done: make(chan struct{}), release: func() { released <- true }}
 	c.run("test", func() { panic("boom") })
 	<-c.done
 	<-released
@@ -206,5 +206,154 @@ func TestClientIP(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// ───────── 留座:手机切到后台再回来 ─────────
+
+func dialSession(t *testing.T, s *httptest.Server, ip, code string, resume bool) *websocket.Conn {
+	t.Helper()
+	u := "ws" + strings.TrimPrefix(s.URL, "http") + "/ws?secret=Mingda2026&session=" + code
+	if resume {
+		u += "&resume=1"
+	}
+	c, _, err := websocket.DefaultDialer.Dial(u, http.Header{"Test-IP": {ip}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+const codeA, codeB = "aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb"
+
+func seated(t *testing.T, s *httptest.Server) (a, b *websocket.Conn) {
+	t.Helper()
+	a = dialSession(t, s, "1.1.1.1", codeA, false)
+	b = dialSession(t, s, "1.1.1.2", codeB, false)
+	expect(t, a, "S:matched")
+	expect(t, b, "S:matched")
+	t.Cleanup(func() { // 立刻收场,别让测试等留座到期
+		for _, code := range []string{codeA, codeB} {
+			if c := sessions.get(code); c != nil {
+				c.shutdown()
+			}
+		}
+	})
+	return a, b
+}
+
+func setGrace(t *testing.T, d time.Duration) {
+	old := graceTime
+	graceTime = d
+	t.Cleanup(func() { graceTime = old })
+}
+
+func send(c *websocket.Conn, m string) { c.WriteMessage(websocket.TextMessage, []byte(m)) }
+
+func TestSeat_ResumeAfterDrop(t *testing.T) {
+	s := startServer(t)
+	a, b := seated(t, s)
+	a.NetConn().Close()
+	expect(t, b, "S:partner_away")
+	send(b, "还在吗")
+	send(b, "我等你")
+	send(b, "/typing") // 过时的不补
+	time.Sleep(50 * time.Millisecond)
+
+	a = dialSession(t, s, "7.7.7.7", codeA, true) // 换了网络也能回来
+	expect(t, a, "S:resumed")
+	expect(t, a, "M:还在吗")
+	expect(t, a, "M:我等你")
+	expect(t, b, "S:partner_back")
+	chatWorks(t, a, b)
+	chatWorks(t, b, a)
+}
+
+// 切到后台时先发 /away,连接随后可能还活着一阵:这期间的消息也不能丢。
+func TestSeat_AwaySignalThenResume(t *testing.T) {
+	s := startServer(t)
+	a, b := seated(t, s)
+	send(a, "/away")
+	expect(t, b, "S:partner_away")
+	send(b, "慢慢来")
+	time.Sleep(50 * time.Millisecond)
+	a2 := dialSession(t, s, "1.1.1.1", codeA, true)
+	expect(t, a2, "S:resumed")
+	expect(t, a2, "M:慢慢来")
+	expect(t, b, "S:partner_back")
+	chatWorks(t, b, a2)
+}
+
+func TestSeat_Expires(t *testing.T) {
+	setGrace(t, 100*time.Millisecond)
+	s := startServer(t)
+	a, b := seated(t, s)
+	a.NetConn().Close()
+	expect(t, b, "S:partner_away")
+	expect(t, b, "S:partner_left")
+	a = dialSession(t, s, "1.1.1.1", codeA, true)
+	expect(t, a, "S:expired")
+}
+
+func TestSeat_ReturningStopsTheClock(t *testing.T) {
+	setGrace(t, 150*time.Millisecond)
+	s := startServer(t)
+	a, b := seated(t, s)
+	a.NetConn().Close()
+	expect(t, b, "S:partner_away")
+	a = dialSession(t, s, "1.1.1.1", codeA, true)
+	expect(t, a, "S:resumed")
+	expect(t, b, "S:partner_back")
+	time.Sleep(300 * time.Millisecond)
+	chatWorks(t, a, b)
+}
+
+func TestSeat_ByeEndsImmediately(t *testing.T) {
+	s := startServer(t)
+	a, b := seated(t, s)
+	send(a, "/bye")
+	a.Close()
+	expect(t, b, "S:partner_left")
+	a = dialSession(t, s, "1.1.1.1", codeA, true)
+	expect(t, a, "S:expired")
+}
+
+func TestSeat_PartnerLeavesWhileAway(t *testing.T) {
+	s := startServer(t)
+	a, b := seated(t, s)
+	a.NetConn().Close()
+	expect(t, b, "S:partner_away")
+	send(b, "先走啦")
+	send(b, "/leave")
+	time.Sleep(50 * time.Millisecond)
+	a = dialSession(t, s, "1.1.1.1", codeA, true)
+	expect(t, a, "S:resumed")
+	expect(t, a, "S:partner_left") // 对话已结束,暂存的内容也清掉了
+}
+
+func TestSeat_WrongCodeIsRejected(t *testing.T) {
+	s := startServer(t)
+	seated(t, s)
+	x := dialSession(t, s, "6.6.6.6", "cccccccccccccccccccc", true)
+	expect(t, x, "S:expired")
+	y := dialSession(t, s, "6.6.6.6", "", true)
+	expect(t, y, "S:expired")
+}
+
+func TestMissed_IsBounded(t *testing.T) {
+	c := newTestClient(t, "", "")
+	c.away = true
+	for range 1000 {
+		c.write(make([]byte, 1000))
+	}
+	if n := len(c.missed); n == 0 || n > missedBytes/1000 {
+		t.Fatalf("kept %d messages", n)
+	}
+	for range 1000 {
+		c.write([]byte("x"))
+	}
+	if n := len(c.missed); n > missedMax {
+		t.Fatalf("kept %d short messages", n)
 	}
 }

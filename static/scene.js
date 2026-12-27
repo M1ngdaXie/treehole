@@ -73,6 +73,7 @@ const Scene = (() => {
   let view = null; // 当前 .view 元素
   let layout = "home"; // home:我左他右;chat:他左我右
   let seat = false; // 是否画空座位的虚线(等人时)
+  // ta.asleep:对方暂时离开时闭着眼
   let typing = false; // 对方头上的打字气泡
   let t = 0;
   let scale = 5;
@@ -116,7 +117,7 @@ const Scene = (() => {
   function drawActor(a, x, table) {
     if (!a.on) return;
     const f = frames(a.pet);
-    const img = a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : seat && t % 45 > 28 ? f.look : f.open;
+    const img = a.asleep || a.blinkAt <= 0 ? f.blink : a.earAt <= 0 ? f.ear : seat && t % 45 > 28 ? f.look : f.open;
     const walking = a.x !== a.goal;
     const up = walking ? (t % 4 < 2 ? 2 : 0) : [0, 2, 3, 2, 0][a.hop] || 0;
     const px = x + Math.round(a.x);
@@ -259,6 +260,9 @@ const Scene = (() => {
     },
     hop(who) {
       (who === "me" ? me : ta).hop = 5;
+    },
+    asleep(on) {
+      ta.asleep = on;
     },
     typing(on) {
       typing = on;

@@ -241,7 +241,7 @@ p,
   text-underline-offset: 4px;
 }
 /* 盖在聊天区底边上,出现和消失时不推动内容 */
-#typing {
+#status {
   position: relative;
   z-index: 1;
   height: 30px;
@@ -249,7 +249,10 @@ p,
   padding: 0 18px;
   background: var(--bg);
 }
-#typing i {
+#status:not(.moving) i {
+  display: none;
+}
+#status i {
   display: inline-block;
   width: 4px;
   height: 4px;
@@ -257,10 +260,10 @@ p,
   background: var(--text);
   animation: dot 0.9s steps(1) infinite;
 }
-#typing i:nth-child(2) {
+#status i:nth-child(2) {
   animation-delay: 0.15s;
 }
-#typing i:nth-child(3) {
+#status i:nth-child(3) {
   animation-delay: 0.3s;
 }
 @keyframes dot {
@@ -274,7 +277,7 @@ p,
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  #typing i {
+  #status i {
     animation: none;
   }
 }
@@ -527,7 +530,7 @@ label input:focus-visible + span {
     padding: 24px 24px 36px;
   }
   #openers,
-  #typing,
+  #status,
   #form {
     padding-left: 24px;
     padding-right: 24px;
