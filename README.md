@@ -94,6 +94,7 @@ Chat messages (3/s, burst 10) and `/skip` (0.5/s, burst 5) are limited per conne
 |---|---|---|
 | `CLIENT_IP_HEADER` | none | Header your proxy sets to the real client IP: `Fly-Client-IP` on Fly.io, usually `X-Real-IP` behind nginx. Must be one the proxy overwrites; never `X-Forwarded-For`. Behind a proxy without it, per-IP limits are off |
 | `MAX_CONNS` | 4000 | Sized for 256 MB (about 25 KB per connection, plus headroom) |
+| `BARK_KEY` | none | Pushes a notification to the owner's iPhone via [Bark](https://github.com/Finb/Bark) when someone has waited 5 seconds alone (at most one every 3 minutes, no visitor data). It is a credential: set it with `fly secrets set`, never commit it |
 | `WS_SECRET` | `Mingda2026` | Must match `SECRET` in `static/app.js` |
 
 ## Logs and privacy

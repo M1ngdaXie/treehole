@@ -111,13 +111,14 @@ type inMsg struct {
 type mmKind int
 
 const (
-	mmRegister mmKind = iota // 首次加入,找人配
-	mmSkip                   // 换一个:解除当前配对并重新找人
-	mmGone                   // 连接焚毁:出队 + 通知对方
-	mmLeave                  // 解除当前配对,不重新找人
-	mmBlock                  // 本人不想再遇到 blockID
-	mmAway                   // 暂时不在:留在队里,但先不配对
-	mmBack                   // 回来了:可以配对了
+	mmRegister     mmKind = iota // 首次加入,找人配
+	mmSkip                       // 换一个:解除当前配对并重新找人
+	mmGone                       // 连接焚毁:出队 + 通知对方
+	mmLeave                      // 解除当前配对,不重新找人
+	mmBlock                      // 本人不想再遇到 blockID
+	mmAway                       // 暂时不在:留在队里,但先不配对
+	mmBack                       // 回来了:可以配对了
+	mmStillWaiting               // 等了一会儿了:若还没配上就通知站长
 )
 
 type mmMsg struct {
@@ -513,6 +514,7 @@ func (c *Client) writePump(l *link) {
 // ───────────────────────── matchmaker(全局唯一 actor)─────────────────────────
 
 func matchmaker() {
+	box := matchbox
 	var waiting []*Client                   // 等待者,每人至多出现一次
 	partners := make(map[*Client]*Client)   // 当前配对图,仅本 goroutine 访问
 	last := make(map[*Client]*Client)       // 上一个聊天对象,用于尽量不马上又配到同一个人
@@ -622,6 +624,9 @@ func matchmaker() {
 		}
 		waiting = append(waiting, c)
 		log.Printf("队列当前等待人数 %d", len(waiting))
+		if hostNotifier != nil {
+			time.AfterFunc(hostNotifier.after, func() { box <- mmMsg{kind: mmStillWaiting, c: c} })
+		}
 	}
 
 	handle := func(m mmMsg) {
@@ -665,6 +670,11 @@ func matchmaker() {
 		case mmAway:
 			away[m.c] = true
 
+		case mmStillWaiting:
+			if slices.Contains(waiting, m.c) && !away[m.c] {
+				hostNotifier.waiting(m.c)
+			}
+
 		case mmBack:
 			delete(away, m.c)
 			// 还在排队就马上找一次;没找到则留在原来的位置
@@ -690,7 +700,7 @@ func matchmaker() {
 			logStatus()
 		}
 	}
-	for m := range matchbox {
+	for m := range box {
 		handle(m)
 	}
 }
@@ -1120,6 +1130,9 @@ func resume(w http.ResponseWriter, r *http.Request, session string) {
 }
 
 func main() {
+	if hostNotifier != nil {
+		log.Println("[通知] 已开启:有人等候时推送到手机")
+	}
 	go matchmaker()
 	go cleanupBuckets()
 	http.HandleFunc("/ws", serveWs)
