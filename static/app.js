@@ -20,13 +20,16 @@
       store.setItem(key, value);
     } catch {}
   }
-  const prefs = { gender: "", seeking: "", pet: "" };
+  const prefs = { gender: "", seeking: "", pet: "", sound: true };
   try {
     const old = JSON.parse(load(localStorage, "yehua") || "{}");
     if (["male", "female"].includes(old.gender)) prefs.gender = old.gender;
     if (["opposite", "same"].includes(old.seeking) && prefs.gender) prefs.seeking = old.seeking;
     if (Object.hasOwn(PETS, old.pet || "")) prefs.pet = old.pet;
+    prefs.sound = old.sound !== false;
   } catch {}
+
+  const savePrefs = () => save(localStorage, "yehua", JSON.stringify(prefs));
 
   // 只在这个标签页里有效的随机串,用于「不想再遇到 TA」;关掉标签页就没了
   let tabId = load(sessionStorage, "yehua-id");
@@ -51,6 +54,70 @@
   const myPet = () => prefs.pet || "calico";
   const hostPet = () => (myPet() === "golden" ? "calico" : "golden"); // 首页上陪着的那只
 
+  // ───────── 声音:只用代码合成,不加载音频文件 ─────────
+  let audio = null;
+  let lastPing = 0;
+  // 浏览器只允许在用户点击之后出声,所以每次点击时都唤醒一下(iOS 切回来后也需要)
+  function wakeAudio() {
+    if (!prefs.sound) return;
+    try {
+      audio ??= new AudioContext();
+      if (audio.state !== "running") audio.resume().catch(() => {});
+    } catch {}
+  }
+  function tone(freq, volume, at, length) {
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    const start = audio.currentTime + at;
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(volume, start + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + length);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(start);
+    osc.stop(start + length);
+  }
+  // 有人坐下:像杯子轻轻碰了一下。安卓同时震一下(iPhone 的浏览器不支持震动)
+  function clink() {
+    if (!prefs.sound) return;
+    navigator.vibrate?.(80);
+    if (audio?.state !== "running") return;
+    tone(1568, 0.12, 0, 0.5);
+    tone(2349, 0.06, 0, 0.35);
+    tone(2093, 0.07, 0.11, 0.6);
+  }
+  // 切到别处时收到消息:更轻,几秒内最多一次
+  function ping() {
+    if (!prefs.sound || !document.hidden || Date.now() - lastPing < 5000) return;
+    lastPing = Date.now();
+    if (audio?.state === "running") tone(1047, 0.06, 0, 0.4);
+  }
+  document.addEventListener("click", wakeAudio);
+
+  // ───────── 别让手机自动熄屏:一熄屏网页就停了,等的人也就错过了 ─────────
+  let lock = null;
+  let lockTimer = 0;
+  let wantLock = false;
+  async function keepAwake(ms) {
+    clearTimeout(lockTimer);
+    wantLock = ms > 0;
+    if (!wantLock) {
+      lock?.release().catch(() => {});
+      lock = null;
+      return;
+    }
+    lockTimer = setTimeout(() => keepAwake(0), ms);
+    await holdLock();
+  }
+  async function holdLock() {
+    if (!wantLock || document.hidden || (lock && !lock.released)) return;
+    try {
+      const got = await navigator.wakeLock.request("screen");
+      if (wantLock) lock = got;
+      else got.release();
+    } catch {} // 不支持或省电模式:照常用,只是会熄屏
+  }
+
   // ───────── 画面 ─────────
   let stage = "home";
   let pair = { me: myPet(), ta: null };
@@ -68,10 +135,17 @@
   function showHome() {
     const seek = { "": "和谁聊都行", opposite: "只和异性聊", same: "只和同性聊" }[prefs.seeking];
     $("prefs").textContent = "现在：" + seek;
+    keepAwake(0);
     Scene.show(show("home"), { me: myPet(), ta: hostPet() });
   }
 
+  function showSound() {
+    $("sound").innerHTML = prefs.sound ? "有人来会响一声 <u>关掉</u>" : "声音已关 <u>打开</u>";
+  }
+
   function showWait() {
+    keepAwake(10 * 60 * 1000); // 最多 10 分钟,免得忘了关把电耗光
+    showSound();
     const since = Date.now();
     const HINT = "先喝口热的，想想从哪说起";
     $("waitText").textContent = HINT;
@@ -100,6 +174,8 @@
     Scene.arrive(ta);
     note(`有人坐下来了\n这次你是${PETS[me].name}，TA 是${PETS[ta].name}${introduce(theirs)}`);
     startTimer();
+    keepAwake(TALK_MS);
+    clink();
     if (document.hidden) document.title = "有人来了 · 夜话";
     // 手机上不自动弹键盘,免得盖住开场白
     if (matchMedia("(hover: hover) and (pointer: fine)").matches) $("input").focus();
@@ -114,6 +190,7 @@
   };
   function showAfter(why) {
     stopTimer();
+    keepAwake(0);
     $("log").textContent = ""; // 上一段对话立即消失
     $("input").value = "";
     $("afterTitle").textContent = AFTER[why][0];
@@ -221,6 +298,8 @@
 
   // ───────── 连接 ─────────
   let ws = null;
+  let resume = false; // 等人时断开了,回到页面后要重连
+  let hiddenAt = 0;
   function transmit(text) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     ws.send(text);
@@ -234,6 +313,7 @@
 
   function connect() {
     hangUp();
+    resume = false;
     showWait();
     const q = new URLSearchParams({ secret: SECRET, id: tabId });
     for (const k of ["gender", "seeking", "pet"]) if (prefs[k]) q.set(k, prefs[k]);
@@ -248,6 +328,12 @@
     sock.onclose = () => {
       if (ws !== sock) return;
       ws = null;
+      // 等人时切去别的 App,手机会断开连接:回来后接着等,不用重新点
+      if (stage === "wait" && opened) {
+        if (document.hidden) resume = true;
+        else connect();
+        return;
+      }
       if (stage === "wait" || stage === "chat") showAfter(opened ? "lost" : "refused");
     };
   }
@@ -259,6 +345,7 @@
       showTyping(false);
       $("openers").hidden = true;
       bubble(text, "other");
+      ping();
       if (isCrisis(text) && !helped.ta) {
         helped.ta = true;
         help("TA 现在可能很难受。不用想着怎么劝，听着就好。也可以告诉 TA，", " 是全国心理援助热线。");
@@ -291,6 +378,15 @@
 
   // ───────── 按钮 ─────────
   $("start").onclick = connect;
+  $("sound").onclick = () => {
+    prefs.sound = !prefs.sound;
+    savePrefs();
+    showSound();
+    if (prefs.sound) {
+      wakeAudio();
+      audio?.resume().then(clink, () => {}); // 让人听听是什么声音
+    }
+  };
   $("cancel").onclick = () => {
     hangUp();
     showHome();
@@ -380,6 +476,7 @@
   $("openSettings").onclick = () => {
     petTouched = false;
     for (const name of ["gender", "seeking"]) for (const r of radios(name)) r.checked = r.value === prefs[name];
+    for (const r of radios("sound")) r.checked = r.value === (prefs.sound ? "on" : "off");
     for (const r of radios("pet")) r.checked = r.value === myPet();
     checkSettings();
     dialog.showModal();
@@ -388,7 +485,8 @@
     prefs.gender = picked("gender");
     prefs.seeking = picked("seeking");
     if (petTouched) prefs.pet = picked("pet");
-    save(localStorage, "yehua", JSON.stringify(prefs));
+    prefs.sound = picked("sound") === "on";
+    savePrefs();
     showHome();
   };
 
@@ -407,7 +505,14 @@
     vv.addEventListener("scroll", fitScreen);
   }
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) document.title = "夜话";
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      return;
+    }
+    document.title = "夜话";
+    holdLock(); // 切走时系统会收回,回来再要一次
+    // 离开太久时连接可能已经死了而浏览器没察觉,干脆重连
+    if (stage === "wait" && (resume || Date.now() - hiddenAt > 40000)) connect();
   });
 
   fitScreen();

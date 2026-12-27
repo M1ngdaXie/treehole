@@ -45,6 +45,7 @@
         <div class="view"></div>
         <div class="actions">
           <button id="cancel" class="btn">先不找了</button>
+          <button id="sound" class="link"></button>
         </div>
       </main>
 
@@ -110,6 +111,13 @@
         <fieldset>
           <legend>我的样子</legend>
           <div id="petPicker"></div>
+        </fieldset>
+        <fieldset>
+          <legend>有人来时响一声</legend>
+          <div class="seg two">
+            <label><input type="radio" name="sound" value="on" /><span>响</span></label>
+            <label><input type="radio" name="sound" value="off" /><span>不响</span></label>
+          </div>
         </fieldset>
         <button id="saveSettings" class="btn main">好了</button>
       </form>
