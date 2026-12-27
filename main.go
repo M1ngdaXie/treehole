@@ -71,8 +71,9 @@ const (
 )
 
 type mmMsg struct {
-	kind mmKind
-	c    *Client
+	kind    mmKind
+	c       *Client
+	partner *Client // 仅 mmSkip 用:发指令时 c 认为的对方(nil == 以为自己没配上)
 }
 
 var matchbox = make(chan mmMsg, 256) // matchmaker 唯一入口;FIFO 保证 Gone 先于后续 Register 被处理
@@ -170,6 +171,9 @@ func (c *Client) handleCtrl(m ctrlMsg) {
 		c.partner = m.partner
 		c.sysMsg("matched")
 	case ctrlPartnerLeft:
+		if c.partner == nil {
+			return // 本人已先 /skip,正在找下一个人,不必再提示
+		}
 		c.partner = nil
 		c.sysMsg("partner_left")
 	}
@@ -192,8 +196,11 @@ func (c *Client) handleIn(m inMsg) {
 			c.sysMsg("rate_limited")
 			return
 		}
+		p := c.partner
 		c.partner = nil // 本地立刻断开,停止再往旧对方投递;matchmaker 负责通知旧对方
-		matchbox <- mmMsg{kind: mmSkip, c: c}
+		// 确认已受理,前端据此才切到「寻找中」。必须先于投递 matchbox,保证排在 matched 之前。
+		c.sysMsg("waiting")
+		matchbox <- mmMsg{kind: mmSkip, c: c, partner: p}
 		return
 	}
 
@@ -269,7 +276,7 @@ func (c *Client) writePump() {
 // ───────────────────────── matchmaker(全局唯一 actor)─────────────────────────
 
 func matchmaker() {
-	var waiting []*Client                 // 至多一个等待者
+	var waiting []*Client                 // 等待者,每人至多出现一次
 	partners := make(map[*Client]*Client) // 当前配对图,仅本 goroutine 访问
 
 	// 统计核心变量 (由于收拢在单 goroutine 处理，天然无锁竞态)
@@ -291,7 +298,7 @@ func matchmaker() {
 		// 计算配对双方的连线时长并输出日志
 		if start, ok := pairStart[c]; ok {
 			duration := time.Since(start).Round(time.Second)
-			log.Printf("[配对断开] 用户(%s) 与 用户(%s) 结束了通话，本次联机时长: %v", c.ip, p.ip, duration)
+			log.Printf("[配对断开] 本次联机时长: %v", duration)
 			delete(pairStart, c)
 			delete(pairStart, p)
 		}
@@ -309,13 +316,30 @@ func matchmaker() {
 		now := time.Now()
 		pairStart[c] = now
 		pairStart[o] = now
-		log.Printf("[配对成功] 用户(%s) ─── 用户(%s) 成功连线", c.ip, o.ip)
+		log.Println("[配对成功]")
 
 		c.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: o})
 		o.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: c})
 	}
 
+	dequeue := func(c *Client) {
+		for i, w := range waiting {
+			if w == c {
+				waiting = append(waiting[:i], waiting[i+1:]...)
+				return
+			}
+		}
+	}
+
+	// enqueue 的调用方须保证 c 当前不在 waiting 里。
 	enqueue := func(c *Client) {
+		// done 总是先于投递 Gone 关闭,所以 Gone 之后才到的 Register/Skip 会在这里被拦下;
+		// 若检查之后才断开,随后的 Gone 会负责清理。
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		for i, w := range waiting {
 			if matches(c, w) {
 				waiting = append(waiting[:i], waiting[i+1:]...)
@@ -331,13 +355,17 @@ func matchmaker() {
 		switch m.kind {
 		case mmRegister:
 			totalUsers++
-			log.Printf("[用户进入] 收到来自 IP: %s 的新 WebSocket 连接", m.c.ip)
+			log.Println("[用户进入] 新 WebSocket 连接")
 			enqueue(m.c)
 			logStatus()
 
 		case mmSkip:
-			log.Printf("[用户指令] 用户(%s) 触发了 /skip 换人机制", m.c.ip)
+			log.Println("[用户指令] 触发了 /skip 换人机制")
+			if p := partners[m.c]; p != nil && p != m.partner {
+				break // 指令发出时新配对的通知还在路上:他要换掉的不是这个人,保留新配对
+			}
 			unpair(m.c)
+			dequeue(m.c) // 等待中重复 /skip:先出队,避免重复入队或配到自己
 			enqueue(m.c)
 			logStatus()
 
@@ -345,33 +373,35 @@ func matchmaker() {
 			totalUsers--
 			// 计算用户从连入服务到最终彻底断开的长短
 			stayDuration := time.Since(m.c.connectTime).Round(time.Second)
-			log.Printf("[用户离开] 用户(%s) 已断开，在树洞内总停留时长: %v", m.c.ip, stayDuration)
+			log.Printf("[用户离开] 在树洞内总停留时长: %v", stayDuration)
 
-			for i, w := range waiting {
-				if w == m.c {
-					waiting = append(waiting[:i], waiting[i+1:]...)
-					break
-				}
-			}
+			dequeue(m.c)
 			unpair(m.c) // 若已配对则通知对方
 			logStatus()
 		}
 	}
 }
+
+// matches 要求双方的偏好都被满足;「随便」只代表自己不挑,不能越过对方的偏好。
 func matches(a, b *Client) bool {
-	// 任一方没有 seeking 偏好 → 随便配，直接匹配
-	if a.seeking == "" || b.seeking == "" {
+	return accepts(a, b) && accepts(b, a)
+}
+
+// accepts 判断 a 的偏好是否接受 b。
+func accepts(a, b *Client) bool {
+	if a.seeking == "" {
 		return true
 	}
-	// 双方都有 seeking 偏好，但任一方没有填性别 → 无法判断，不匹配
 	if a.gender == "" || b.gender == "" {
-		return false
+		return false // 有偏好但性别未知,无法判断
 	}
-	sameGender := a.gender == b.gender
-	// 双方的 seeking 必须互相满足
-	aOK := (a.seeking == "opposite" && !sameGender) || (a.seeking == "same" && sameGender)
-	bOK := (b.seeking == "opposite" && !sameGender) || (b.seeking == "same" && sameGender)
-	return aOK && bOK
+	switch a.seeking {
+	case "opposite":
+		return a.gender != b.gender
+	case "same":
+		return a.gender == b.gender
+	}
+	return false
 }
 
 // ───────────────────────── 限流(标准库令牌桶,按 IP)─────────────────────────

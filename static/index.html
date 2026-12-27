@@ -675,6 +675,9 @@
               log("你们已相遇 · 不保存记录,看完即焚", "note");
               startTimer();
               $("input").focus();
+            } else if (kind === "waiting") {
+              // 服务端已受理 /skip,正在找下一个人。
+              backToMatching();
             } else if (kind === "still_waiting") {
               // 服务端已停止等待:停掉转圈,告诉用户现在没人,需主动重新匹配。
               noOneOnline();
@@ -683,7 +686,11 @@
               partnerLeft();
             } else if (kind === "rate_limited") {
               // 被限流:温和提示,不改变界面、不断连。
-              log("慢一点,稍等再发…", "note");
+              if ($("chat").classList.contains("hide")) {
+                $("matchText").textContent = "慢一点,稍等再试…";
+              } else {
+                log("慢一点,稍等再试…", "note");
+              }
             }
           } else if (raw.startsWith("M:")) {
             // 对方的话
@@ -771,9 +778,9 @@
       });
       // 换一个人 / 对方离开后再配一个 —— 同一个动作:解除当前配对(若有,服务端会
       // 通知对方),自己回到寻找中等下一个人。skip 和 next 本是一回事,统一发 /skip。
+      // 等服务端回 S:waiting 才切界面:若被限流,当前配对仍在,不能让用户卡在"寻找中"。
       function nextPerson() {
         sendCtrl("/skip");
-        backToMatching();
       }
       $("skip").onclick = nextPerson;
       $("rematch").onclick = nextPerson;
