@@ -247,3 +247,36 @@ func TestMatchmaker_LogsNoIP(t *testing.T) {
 		t.Fatalf("log leaks client IP:\n%s", buf.String())
 	}
 }
+
+// 有别人可配时,优先避开刚分开的人,即使他排得更靠前。
+func TestMatch_PrefersSomeoneNewOverLastPartner(t *testing.T) {
+	startMatchmaker(t)
+	a, b := join(t, "male", ""), join(t, "female", "")
+	received(a)
+	received(b)
+	skip(a)                        // a 排在队头
+	c := join(t, "female", "same") // 与 a 不合,与 b 合得来
+	wantFrames(t, "a", a, "S:waiting")
+	received(b)
+
+	skip(b)
+	received(b)
+	received(c)
+	wantPaired(t, b, c)
+	wantFrames(t, "a", a)
+}
+
+// 人少时不能干等:只剩刚分开的人,就立刻配回去。
+func TestMatch_FallsBackToLastPartnerImmediately(t *testing.T) {
+	startMatchmaker(t)
+	a, b := join(t, "", ""), join(t, "", "")
+	received(a)
+	received(b)
+	skip(a)
+	received(a)
+	received(b)
+	skip(b)
+	wantFrames(t, "a", a, "S:matched")
+	wantFrames(t, "b", b, "S:waiting", "S:matched")
+	wantPaired(t, a, b)
+}

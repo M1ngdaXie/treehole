@@ -278,6 +278,7 @@ func (c *Client) writePump() {
 func matchmaker() {
 	var waiting []*Client                 // 等待者,每人至多出现一次
 	partners := make(map[*Client]*Client) // 当前配对图,仅本 goroutine 访问
+	last := make(map[*Client]*Client)     // 上一个聊天对象,用于尽量不马上又配到同一个人
 
 	// 统计核心变量 (由于收拢在单 goroutine 处理，天然无锁竞态)
 	totalUsers := 0
@@ -305,6 +306,7 @@ func matchmaker() {
 
 		delete(partners, c)
 		delete(partners, p)
+		last[c], last[p] = p, c
 		p.sendCtrl(ctrlMsg{kind: ctrlPartnerLeft}) // 非阻塞
 	}
 
@@ -340,12 +342,24 @@ func matchmaker() {
 			return
 		default:
 		}
-		for i, w := range waiting {
-			if matches(c, w) {
-				waiting = append(waiting[:i], waiting[i+1:]...)
-				pair(c, w)
-				return
+		// 优先配给等得最久且不是刚分开的人;只剩刚分开的人时也立刻配,绝不为此让人干等。
+		var pick *Client
+		for _, w := range waiting {
+			if !matches(c, w) {
+				continue
 			}
+			if last[c] != w && last[w] != c {
+				pick = w
+				break
+			}
+			if pick == nil {
+				pick = w
+			}
+		}
+		if pick != nil {
+			dequeue(pick)
+			pair(c, pick)
+			return
 		}
 		waiting = append(waiting, c)
 		log.Printf("队列当前等待人数 %d", len(waiting))
@@ -377,6 +391,7 @@ func matchmaker() {
 
 			dequeue(m.c)
 			unpair(m.c) // 若已配对则通知对方
+			delete(last, m.c)
 			logStatus()
 		}
 	}

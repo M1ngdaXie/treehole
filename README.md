@@ -8,6 +8,7 @@ An anonymous "tree hole" chat backend that pairs two random strangers for an eph
 - They can chat anonymously — no accounts, no history
 - The server **never stores messages**: each message is relayed once between the two paired connections and dropped
 - Users can set a gender and who they want to meet (anyone / opposite / same); a pair forms only if **both** sides' preferences are met, and "anyone" never overrides the other side's preference
+- Matching prefers someone other than your last partner, but re-pairs you immediately if nobody else fits
 - Either user can `/skip` to leave and be re-queued for a new match
 - No database, no Redis — all pairing state lives in memory
 
