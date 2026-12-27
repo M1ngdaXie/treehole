@@ -1,11 +1,15 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +40,20 @@ const (
 const (
 	cmdSkip = "/skip"
 	cmdNext = "/next" // 历史别名,等价于 /skip
+
+	cmdLeave = "/leave" // 离开当前对方,但不重新排队(连接保留,之后可 /skip 再找人)
+	cmdBlock = "/block" // 不想再遇到最近聊过的这个人
 )
+
+const (
+	blockTTL = 24 * time.Hour // 「不想再遇到」只记在内存里,到期或重启即忘
+	maxIDLen = 64
+)
+
+// 小动物:每次配对由服务器分配,双方看到的一致。名字须与 static/pets.js 一致。
+const defaultPet = "calico"
+
+var pets = []string{defaultPet, "orange", "cream", "white", "golden", "labrador", "samoyed"}
 
 // ───────────────────────── 消息类型 ─────────────────────────
 
@@ -51,6 +68,7 @@ const (
 type ctrlMsg struct {
 	kind    ctrlKind
 	partner *Client // 仅 ctrlMatched 用
+	me, ta  string  // 仅 ctrlMatched 用:本人与对方的小动物
 }
 
 // 入站消息(→ client.loop),走 in 信道。
@@ -68,11 +86,15 @@ const (
 	mmRegister mmKind = iota // 首次加入,找人配
 	mmSkip                   // 换一个:解除当前配对并重新找人
 	mmGone                   // 连接焚毁:出队 + 通知对方
+	mmLeave                  // 解除当前配对,不重新找人
+	mmBlock                  // 本人不想再遇到 blockID
 )
 
 type mmMsg struct {
-	kind mmKind
-	c    *Client
+	kind    mmKind
+	c       *Client
+	partner *Client // 仅 mmSkip / mmLeave 用:发指令时 c 认为的对方(nil == 以为自己没配上)
+	blockID string  // 仅 mmBlock 用
 }
 
 var matchbox = make(chan mmMsg, 256) // matchmaker 唯一入口;FIFO 保证 Gone 先于后续 Register 被处理
@@ -86,6 +108,8 @@ type Client struct {
 	ip      string        // 限流键
 	gender  string        // "male" | "female" | ""
 	seeking string        // "opposite" | "same" | "" (空==随便)
+	id      string        // 浏览器标签页自带的随机串,只用于「不想再遇到」;不写日志、不告诉对方
+	pet     string        // 自选的小动物;空 == 由服务器分配
 	ctrl    chan ctrlMsg  // 控制信箱(matchmaker 投)
 	in      chan inMsg    // 入站信箱(自己的 readPump + 对方的聊天)
 	out     chan []byte   // 出站信箱(writePump 抽干写回连接)
@@ -93,6 +117,7 @@ type Client struct {
 	once    sync.Once
 
 	partner *Client // 仅 loop() 访问
+	lastID  string  // 仅 loop() 访问:最近聊过的人的 id,供 /block 用(只存 id,避免旧连接互相引用而无法回收)
 
 	connectTime time.Time // 统计：记录连接建立的时间
 }
@@ -168,8 +193,12 @@ func (c *Client) handleCtrl(m ctrlMsg) {
 	switch m.kind {
 	case ctrlMatched:
 		c.partner = m.partner
-		c.sysMsg("matched")
+		c.lastID = m.partner.id
+		c.sysMsg("matched " + m.me + " " + m.ta)
 	case ctrlPartnerLeft:
+		if c.partner == nil {
+			return // 本人已先 /skip,正在找下一个人,不必再提示
+		}
 		c.partner = nil
 		c.sysMsg("partner_left")
 	}
@@ -192,8 +221,26 @@ func (c *Client) handleIn(m inMsg) {
 			c.sysMsg("rate_limited")
 			return
 		}
+		p := c.partner
 		c.partner = nil // 本地立刻断开,停止再往旧对方投递;matchmaker 负责通知旧对方
-		matchbox <- mmMsg{kind: mmSkip, c: c}
+		// 确认已受理,前端据此才切到「寻找中」。必须先于投递 matchbox,保证排在 matched 之前。
+		c.sysMsg("waiting")
+		matchbox <- mmMsg{kind: mmSkip, c: c, partner: p}
+		return
+
+	// 下面两条不需要限流:执行一次后状态即清空,再发是空操作;要再来一次得先经过限流的 /skip。
+	case cmdLeave:
+		if p := c.partner; p != nil {
+			c.partner = nil
+			matchbox <- mmMsg{kind: mmLeave, c: c, partner: p}
+		}
+		return
+	case cmdBlock:
+		if id := c.lastID; id != "" {
+			c.lastID = ""
+			matchbox <- mmMsg{kind: mmBlock, c: c, blockID: id}
+			c.sysMsg("blocked")
+		}
 		return
 	}
 
@@ -269,8 +316,15 @@ func (c *Client) writePump() {
 // ───────────────────────── matchmaker(全局唯一 actor)─────────────────────────
 
 func matchmaker() {
-	var waiting []*Client                 // 至多一个等待者
-	partners := make(map[*Client]*Client) // 当前配对图,仅本 goroutine 访问
+	var waiting []*Client                   // 等待者,每人至多出现一次
+	partners := make(map[*Client]*Client)   // 当前配对图,仅本 goroutine 访问
+	last := make(map[*Client]*Client)       // 上一个聊天对象,用于尽量不马上又配到同一个人
+	blocks := make(map[[2]string]time.Time) // {谁, 不想遇到谁} → 到期时间
+
+	blocked := func(a, b *Client) bool {
+		now := time.Now()
+		return now.Before(blocks[[2]string{a.id, b.id}]) || now.Before(blocks[[2]string{b.id, a.id}])
+	}
 
 	// 统计核心变量 (由于收拢在单 goroutine 处理，天然无锁竞态)
 	totalUsers := 0
@@ -291,16 +345,18 @@ func matchmaker() {
 		// 计算配对双方的连线时长并输出日志
 		if start, ok := pairStart[c]; ok {
 			duration := time.Since(start).Round(time.Second)
-			log.Printf("[配对断开] 用户(%s) 与 用户(%s) 结束了通话，本次联机时长: %v", c.ip, p.ip, duration)
+			log.Printf("[配对断开] 本次联机时长: %v", duration)
 			delete(pairStart, c)
 			delete(pairStart, p)
 		}
 
 		delete(partners, c)
 		delete(partners, p)
+		last[c], last[p] = p, c
 		p.sendCtrl(ctrlMsg{kind: ctrlPartnerLeft}) // 非阻塞
 	}
 
+	// pair 把刚来的 c 配给正在等的 o。
 	pair := func(c *Client, o *Client) {
 		partners[c] = o
 		partners[o] = c
@@ -309,19 +365,49 @@ func matchmaker() {
 		now := time.Now()
 		pairStart[c] = now
 		pairStart[o] = now
-		log.Printf("[配对成功] 用户(%s) ─── 用户(%s) 成功连线", c.ip, o.ip)
+		log.Println("[配对成功]")
 
-		c.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: o})
-		o.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: c})
+		oPet, cPet := assignPets(o.pet, c.pet)
+		c.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: o, me: cPet, ta: oPet})
+		o.sendCtrl(ctrlMsg{kind: ctrlMatched, partner: c, me: oPet, ta: cPet})
 	}
 
-	enqueue := func(c *Client) {
+	dequeue := func(c *Client) {
 		for i, w := range waiting {
-			if matches(c, w) {
+			if w == c {
 				waiting = append(waiting[:i], waiting[i+1:]...)
-				pair(c, w)
 				return
 			}
+		}
+	}
+
+	// enqueue 的调用方须保证 c 当前不在 waiting 里。
+	enqueue := func(c *Client) {
+		// done 总是先于投递 Gone 关闭,所以 Gone 之后才到的 Register/Skip 会在这里被拦下;
+		// 若检查之后才断开,随后的 Gone 会负责清理。
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		// 优先配给等得最久且不是刚分开的人;只剩刚分开的人时也立刻配,绝不为此让人干等。
+		var pick *Client
+		for _, w := range waiting {
+			if !matches(c, w) || blocked(c, w) {
+				continue
+			}
+			if last[c] != w && last[w] != c {
+				pick = w
+				break
+			}
+			if pick == nil {
+				pick = w
+			}
+		}
+		if pick != nil {
+			dequeue(pick)
+			pair(c, pick)
+			return
 		}
 		waiting = append(waiting, c)
 		log.Printf("队列当前等待人数 %d", len(waiting))
@@ -331,47 +417,92 @@ func matchmaker() {
 		switch m.kind {
 		case mmRegister:
 			totalUsers++
-			log.Printf("[用户进入] 收到来自 IP: %s 的新 WebSocket 连接", m.c.ip)
+			log.Println("[用户进入] 新 WebSocket 连接")
 			enqueue(m.c)
 			logStatus()
 
 		case mmSkip:
-			log.Printf("[用户指令] 用户(%s) 触发了 /skip 换人机制", m.c.ip)
+			log.Println("[用户指令] 触发了 /skip 换人机制")
+			if p := partners[m.c]; p != nil && p != m.partner {
+				break // 指令发出时新配对的通知还在路上:他要换掉的不是这个人,保留新配对
+			}
 			unpair(m.c)
+			dequeue(m.c) // 等待中重复 /skip:先出队,避免重复入队或配到自己
 			enqueue(m.c)
 			logStatus()
+
+		case mmLeave:
+			if partners[m.c] == m.partner {
+				unpair(m.c)
+				logStatus()
+			}
+
+		case mmBlock:
+			now := time.Now()
+			for k, exp := range blocks {
+				if now.After(exp) {
+					delete(blocks, k)
+				}
+			}
+			blocks[[2]string{m.c.id, m.blockID}] = now.Add(blockTTL)
 
 		case mmGone:
 			totalUsers--
 			// 计算用户从连入服务到最终彻底断开的长短
 			stayDuration := time.Since(m.c.connectTime).Round(time.Second)
-			log.Printf("[用户离开] 用户(%s) 已断开，在树洞内总停留时长: %v", m.c.ip, stayDuration)
+			log.Printf("[用户离开] 在树洞内总停留时长: %v", stayDuration)
 
-			for i, w := range waiting {
-				if w == m.c {
-					waiting = append(waiting[:i], waiting[i+1:]...)
-					break
-				}
-			}
+			dequeue(m.c)
 			unpair(m.c) // 若已配对则通知对方
+			delete(last, m.c)
 			logStatus()
 		}
 	}
 }
+
+// assignPets 决定这一对各是哪只小动物。自选的优先;没选的话,等的人是默认的三花
+// (他在等待画面里看到的就是三花),后来的人随机。除非两人自选了同一只,否则不会撞脸。
+func assignPets(waiter, newcomer string) (string, string) {
+	if waiter == "" {
+		waiter = defaultPet
+		if newcomer == defaultPet {
+			waiter = randomPetExcept(newcomer)
+		}
+	}
+	if newcomer == "" {
+		newcomer = randomPetExcept(waiter)
+	}
+	return waiter, newcomer
+}
+
+func randomPetExcept(p string) string {
+	for {
+		if q := pets[mrand.IntN(len(pets))]; q != p {
+			return q
+		}
+	}
+}
+
+// matches 要求双方的偏好都被满足;「随便」只代表自己不挑,不能越过对方的偏好。
 func matches(a, b *Client) bool {
-	// 任一方没有 seeking 偏好 → 随便配，直接匹配
-	if a.seeking == "" || b.seeking == "" {
+	return accepts(a, b) && accepts(b, a)
+}
+
+// accepts 判断 a 的偏好是否接受 b。
+func accepts(a, b *Client) bool {
+	if a.seeking == "" {
 		return true
 	}
-	// 双方都有 seeking 偏好，但任一方没有填性别 → 无法判断，不匹配
 	if a.gender == "" || b.gender == "" {
-		return false
+		return false // 有偏好但性别未知,无法判断
 	}
-	sameGender := a.gender == b.gender
-	// 双方的 seeking 必须互相满足
-	aOK := (a.seeking == "opposite" && !sameGender) || (a.seeking == "same" && sameGender)
-	bOK := (b.seeking == "opposite" && !sameGender) || (b.seeking == "same" && sameGender)
-	return aOK && bOK
+	switch a.seeking {
+	case "opposite":
+		return a.gender != b.gender
+	case "same":
+		return a.gender == b.gender
+	}
+	return false
 }
 
 // ───────────────────────── 限流(标准库令牌桶,按 IP)─────────────────────────
@@ -511,6 +642,12 @@ func clientIP(r *http.Request) string {
 
 // ───────────────────────── HTTP ─────────────────────────
 
+func newID() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 func serveWs(w http.ResponseWriter, r *http.Request) {
 	// ──────────────────────── 核心公网防线 ────────────────────────
 	// 从 URL 的 Query 参数中提取我们约定的暗号 "secret"
@@ -534,8 +671,18 @@ func serveWs(w http.ResponseWriter, r *http.Request) {
 		log.Println("upgrade:", err)
 		return
 	}
+	pet := r.URL.Query().Get("pet")
+	if !slices.Contains(pets, pet) {
+		pet = ""
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" || len(id) > maxIDLen {
+		id = newID() // 没带 id 的客户端:只在本次连接内有效
+	}
 	c := &Client{
 		conn:        conn,
+		id:          id,
+		pet:         pet,
 		ip:          clientIP(r),
 		gender:      gender,
 		seeking:     seeking,
@@ -557,7 +704,12 @@ func main() {
 	http.HandleFunc("/ws", serveWs)
 	// 有 ./static 就用它;否则提供一个内置最小测试页,开箱即可双标签测试。
 	if _, err := os.Stat("./static/index.html"); err == nil {
-		http.Handle("/", http.FileServer(http.Dir("./static")))
+		files := http.FileServer(http.Dir("./static"))
+		http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			// 每次都向服务器确认有没有更新(没变则 304),避免部署后旧页面配新协议。
+			w.Header().Set("Cache-Control", "no-cache")
+			files.ServeHTTP(w, r)
+		})
 	} else {
 		http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/" {

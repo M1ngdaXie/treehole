@@ -1,0 +1,481 @@
+/* 夜话:深夜里两只小动物围着桌子。底色近黑、最亮处是灰白,不用纯白,避免夜里刺眼。
+   标题和按钮用像素字;聊天内容用系统字体,长段的话才读得清。 */
+
+/* pixel-ui 只含界面上用到的字(约 13KB);改文案后若有缺字,浏览器会自动去取 pixel-full。
+   重新裁剪的方法见 README。 */
+@font-face {
+  font-family: "Pixel Latin";
+  src: url("fonts/pixel-latin.woff2") format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Pixel UI";
+  src: url("fonts/pixel-ui.woff2") format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Pixel Full";
+  src: url("fonts/pixel-full.woff2") format("woff2");
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0e0d10;
+  --ground: #17161a;
+  --box: #26242a;
+  --line: #4b4850;
+  --text: #dedad2;
+  --muted: #b3afb6;
+  --mine: #b9b5ae;
+  --focus: #dd924f;
+  --pixel: "Pixel Latin", "Pixel UI", "Pixel Full", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --plain: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --safe-t: env(safe-area-inset-top, 0px);
+  --safe-b: env(safe-area-inset-bottom, 0px);
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+body {
+  color: var(--text);
+  font: 18px/28px var(--pixel);
+  -webkit-text-size-adjust: 100%;
+}
+h1,
+h2,
+p {
+  margin: 0;
+  font-weight: 400;
+}
+h1 {
+  font-size: 36px;
+  line-height: 48px;
+}
+p,
+.note {
+  color: var(--muted);
+  white-space: pre-line;
+}
+
+/* 高度和位置由 app.js 跟随可视区域更新,手机弹出键盘时输入框不会被挡住 */
+#app {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--top, 0px);
+  height: var(--height, 100dvh);
+  overflow: hidden;
+  container-type: size;
+}
+#scene {
+  position: absolute;
+  left: 0;
+  top: 0;
+  image-rendering: pixelated;
+}
+.stage {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.words {
+  padding: calc(56px + var(--safe-t)) 24px 0;
+}
+.words p {
+  margin-top: 12px;
+}
+.words.mid {
+  text-align: center;
+  padding-top: calc(12vh + var(--safe-t));
+}
+.view {
+  flex: 1;
+  min-height: 0;
+}
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 20px calc(18px + var(--safe-b));
+}
+
+/* 像素圆角:四条硬边阴影拼出缺角的方块 */
+.btn {
+  --c: var(--box);
+  margin: 4px;
+  padding: 8px 14px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 0;
+  background: var(--c);
+  box-shadow: 0 -4px 0 var(--c), 0 4px 0 var(--c), -4px 0 0 var(--c), 4px 0 0 var(--c);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.btn.main {
+  --c: var(--text);
+  color: var(--bg);
+}
+.actions .btn.main {
+  min-height: 56px;
+  font-size: 24px;
+}
+.link {
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.link u {
+  color: var(--text);
+  text-underline-offset: 5px;
+}
+.btn:active,
+.link:active {
+  transform: translateY(2px);
+}
+.btn:disabled,
+.link:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 6px;
+}
+@media (hover: hover) {
+  .btn:not(.main):not(:disabled):hover {
+    --c: #35323a;
+  }
+  .btn.main:not(:disabled):hover {
+    --c: #c9c5bd;
+  }
+}
+
+/* ---- 聊天 ---- */
+#chat .view {
+  flex: none;
+  height: calc(clamp(112px, 25%, 206px) + var(--safe-t));
+}
+.bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: calc(6px + var(--safe-t)) 10px 0 18px;
+}
+.bar .link {
+  margin-left: auto;
+}
+#log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 14px;
+  background: var(--bg);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+#log:focus-visible {
+  outline-offset: -2px;
+}
+.b {
+  --c: var(--box);
+  align-self: flex-start;
+  max-width: min(78%, 420px);
+  margin: 4px;
+  padding: 5px 12px;
+  background: var(--c);
+  box-shadow: 0 -4px 0 var(--c), 0 4px 0 var(--c), -4px 0 0 var(--c), 4px 0 0 var(--c);
+  font: 16px/26px var(--plain);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.b.mine {
+  --c: var(--mine);
+  align-self: flex-end;
+  color: var(--bg);
+}
+.note {
+  align-self: center;
+  max-width: 320px;
+  padding: 4px 0;
+  text-align: center;
+}
+.note.help {
+  font: 16px/26px var(--plain);
+  color: var(--text);
+}
+.note.help a {
+  color: inherit;
+  font-weight: 700;
+  text-underline-offset: 4px;
+}
+#openers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 8px;
+  background: var(--bg);
+}
+#openers p {
+  padding-left: 4px;
+}
+.say {
+  font: 16px/24px var(--plain);
+  text-align: left;
+}
+#form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 8px 14px calc(14px + var(--safe-b));
+  background: var(--bg);
+}
+#input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  max-height: 122px;
+  margin: 4px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 0;
+  resize: none;
+  background: var(--box);
+  box-shadow: 0 -4px 0 var(--box), 0 4px 0 var(--box), -4px 0 0 var(--box), 4px 0 0 var(--box);
+  color: var(--text);
+  font: 16px/26px var(--plain); /* 不小于 16px,iOS 聚焦时才不会放大页面 */
+}
+#input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+#input:focus {
+  outline: 2px solid var(--line);
+  outline-offset: 4px;
+}
+#send {
+  flex: none;
+  width: 48px;
+  height: 44px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+#send svg {
+  width: 28px;
+  fill: currentColor;
+}
+
+/* 键盘弹出或横屏,高度不够:开场白排成一行,左右滑 */
+@container (max-height: 500px) {
+  #openers {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  #openers p {
+    display: none;
+  }
+  .say {
+    flex: none;
+  }
+}
+
+/* 极矮的窗口:收起副标题,给小动物留位置 */
+@container (max-height: 500px) and (max-width: 719px) {
+  .words p {
+    display: none;
+  }
+}
+
+/* ---- 设置 ---- */
+dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 22px 18px;
+  border: 4px solid var(--line);
+  background: var(--ground);
+  color: var(--text);
+  overflow-y: auto;
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 70%);
+}
+dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+dialog h2 {
+  font-size: 24px;
+}
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+legend {
+  padding: 0 0 8px;
+  color: var(--muted);
+}
+.seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+#petPicker {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.seg label,
+#petPicker label {
+  position: relative;
+  cursor: pointer;
+}
+label input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+label span {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  background: var(--box);
+}
+#petPicker span {
+  gap: 4px;
+  padding: 8px 0 4px;
+  font-size: 15px;
+  line-height: 24px;
+}
+#petPicker canvas {
+  width: 64px;
+  height: 60px;
+  image-rendering: pixelated;
+}
+.seg input:checked + span {
+  background: var(--text);
+  color: var(--bg);
+}
+#petPicker input:checked + span {
+  outline: 4px solid var(--text);
+  outline-offset: -4px;
+}
+label input:focus-visible + span {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.hint:not(:empty) {
+  margin-top: 8px;
+  color: var(--text);
+}
+
+/* ---- 小屏手机 ---- */
+@media (max-width: 359px), (max-height: 600px) {
+  h1 {
+    font-size: 30px;
+    line-height: 40px;
+  }
+  .words {
+    padding-top: calc(28px + var(--safe-t));
+  }
+  .words.mid {
+    padding-top: calc(28px + var(--safe-t));
+  }
+  .actions {
+    gap: 8px;
+    padding-top: 10px;
+  }
+}
+@media (max-width: 340px) {
+  h1 {
+    font-size: 27px;
+  }
+  #petPicker {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* ---- 电脑 / 横屏:左边是小动物,右边说话 ---- */
+@media (min-width: 720px) {
+  .stage {
+    --panel: clamp(340px, 42%, 520px);
+    margin-left: auto;
+    width: var(--panel);
+    background: var(--bg);
+    border-left: 4px solid var(--box);
+    justify-content: center;
+  }
+  .stage > .view,
+  #chat .view {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: calc(100% - clamp(340px, 42%, 520px));
+    height: 100%;
+    flex: none;
+  }
+  .words,
+  .words.mid {
+    padding: 0 36px;
+    text-align: left;
+  }
+  .actions {
+    padding: 36px 32px 0;
+  }
+  #home .link,
+  #after .link {
+    align-self: flex-start;
+  }
+  .bar {
+    padding: 16px 20px;
+  }
+  #log {
+    padding: 24px;
+  }
+  #openers,
+  #form {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+  #form {
+    padding-bottom: 20px;
+  }
+}
+@media (min-width: 720px) and (max-height: 600px) {
+  .actions {
+    padding-top: 16px;
+  }
+}
