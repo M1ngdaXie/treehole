@@ -96,6 +96,10 @@ Chat messages (3/s, burst 10) and `/skip` (0.5/s, burst 5) are limited per conne
 | `MAX_CONNS` | 4000 | Sized for 256 MB (about 25 KB per connection, plus headroom) |
 | `WS_SECRET` | `Mingda2026` | Must match `SECRET` in `static/app.js` |
 
+## Logs and privacy
+
+Refused connections (wrong secret, too frequent, over a limit) are logged with the full IP. Ordinary visitors are logged with a masked one (`123.45.*.*`). Pairing and chat logs never contain an IP.
+
 ## Failure isolation
 
 A panic in one connection drops only that connection, and a panic while matching drops only that message. The matchmaker never blocks on a client, so a frozen phone cannot stall others. Someone who loses signal is detected within 45 seconds and their partner is told.
